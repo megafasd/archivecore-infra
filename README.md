@@ -172,6 +172,7 @@ For each message, in chat-service ([`chat.service.ts`](../business-layer/apps/ch
 2. **Embed** the query.
 3. **Hybrid search** in knowledge-service ([`chunks.repository.ts`](../service-layer/apps/knowledge-service/src/chunks.repository.ts)): nearest chunks by cosine distance through the HNSW index, plus a full-text search, fused with **Reciprocal Rank Fusion** ([`rrf.ts`](../service-layer/libs/search/src/rrf.ts)), `score = Σ 1/(60 + rank)`. Vector search finds paraphrases; full-text search finds exact names, codes and numbers that embeddings blur. Scope: the shared library plus only this conversation's attachments.
 4. **Relevance gate.** Chunks below a cosine similarity of 0.45 are dropped. If nothing is left, the model answers from general knowledge and is told not to cite anything. This is how "use the uploads only when necessary" is enforced.
+   **Except for files the user points at** ([`focus.ts`](../business-layer/libs/chat/src/focus.ts)): files sent with the message, or a recently sent file the follow-up refers to ("summarize this file", "who sings it?"). Their best 3 chunks, from a search limited to those files, skip the cutoff and come first, and the prompt names the file the question is about. Which file a follow-up refers to is decided by the condense step, which returns `{query, file}` as structured output over the chat's recently sent file names. Similarity alone cannot make this call: "summarize this file" scored 0.29 against the file, an unrelated "write a haiku" 0.36.
 5. **Assemble** the prompt within the token budget, with numbered excerpts.
 6. **Stream** the answer to api-gateway over gRPC (and on to the browser over SSE), then store it in conversation-service with its citations and real token counts. Citation numbers that point at no excerpt are removed before saving.
 
@@ -245,5 +246,6 @@ See [`.env.example`](.env.example). The main knobs:
 - A 4B model sometimes answers without writing citation markers; the UI then lists the chunks it was given as its sources. With no context it may also make up an answer.
 - `prisma migrate dev` reports drift for the HNSW index and the generated `tsvector` column, which Prisma's schema cannot express; `migrate deploy` (used by the containers) is unaffected.
 - Scanned PDFs (images without a text layer) are not OCR'd.
-- The relevance gate looks only at cosine similarity, so a question worded loosely ("what is the leave policy in this file?") can miss a file that full-text search ranks first, even a file sent with that very message.
+- Library files and files the user does not point at still go through the similarity cutoff alone, so a loosely worded question can miss them. Deciding which sent file a follow-up means relies on the 4B model; it was right on 12 of 12 test follow-ups (6 about a file, 6 unrelated).
+- A file still being processed when the message is sent has no chunks yet, so it cannot be used for that message.
 - The hallucination filter treats a sung chorus repeated inside one segment as a loop and drops it.
