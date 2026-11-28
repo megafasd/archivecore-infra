@@ -1,6 +1,36 @@
 name: ai-test
 
+# Settings shared by the business services (api-gateway, ingestion-worker, chat-service).
+x-business-env: &business-env
+  KNOWLEDGE_SERVICE_URL: knowledge-service:50051
+  CONVERSATION_SERVICE_URL: conversation-service:50052
+  CHAT_SERVICE_URL: chat-service:50053
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  STORAGE_DIR: /data
+  OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+  EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
+  EMBED_DIM: ${EMBED_DIM:-1024}
+  CHAT_MODEL: ${CHAT_MODEL:-qwen3.5:4b}
+  OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
+  WHISPER_URL: http://whisper:8000
+  WHISPER_MODEL: ${WHISPER_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
+  CHUNK_TOKENS: ${CHUNK_TOKENS:-400}
+  CHUNK_OVERLAP: ${CHUNK_OVERLAP:-60}
+  MEDIA_WINDOW_SECONDS: ${MEDIA_WINDOW_SECONDS:-30}
+  VIDEO_SCENE_THRESHOLD: ${VIDEO_SCENE_THRESHOLD:-0.3}
+  VIDEO_MAX_KEYFRAMES: ${VIDEO_MAX_KEYFRAMES:-40}
+  MAX_PROMPT_IMAGES: ${MAX_PROMPT_IMAGES:-3}
+  RAG_TOP_K: ${RAG_TOP_K:-6}
+  RAG_MIN_SIMILARITY: ${RAG_MIN_SIMILARITY:-0.45}
+
+x-ollama-host: &ollama-host
+  # Ollama runs on the host, not in compose.
+  - "host.docker.internal:host-gateway"
+
 services:
+  # ---------- infrastructure ----------
+
   postgres:
     image: pgvector/pgvector:pg17
     environment:
@@ -11,8 +41,25 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Creates one database per data service on first start.
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    # Event bus (pub/sub) and BullMQ job queue. AOF keeps queued jobs across restarts.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      # Host port 6380: 6379 is often taken by other local projects. Containers use redis:6379.
+      - "${REDIS_HOST_PORT:-6380}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -34,66 +81,109 @@ services:
               count: all
               capabilities: [gpu]
 
-  service-layer:
-    build: ../service-layer
+  # ---------- service layer (data, gRPC, Prisma) ----------
+
+  knowledge-service:
+    build:
+      context: ../service-layer
+      args: { APP: knowledge-service }
     environment:
-      GRPC_PORT: 50051
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_USER: ${POSTGRES_USER:-rag}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-rag}
-      DB_NAME: ${POSTGRES_DB:-rag}
+      KNOWLEDGE_GRPC_PORT: 50051
+      KNOWLEDGE_DATABASE_URL: postgresql://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/rag_knowledge
       EMBED_DIM: ${EMBED_DIM:-1024}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
     ports:
       - "50051:50051"
     depends_on:
-      postgres:
-        condition: service_healthy
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
     restart: unless-stopped
 
-  business-layer:
-    build: ../business-layer
+  conversation-service:
+    build:
+      context: ../service-layer
+      args: { APP: conversation-service }
     environment:
+      CONVERSATION_GRPC_PORT: 50052
+      CONVERSATION_DATABASE_URL: postgresql://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/rag_conversation
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    ports:
+      - "50052:50052"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  # ---------- business layer (orchestration, no database driver) ----------
+
+  api-gateway:
+    build:
+      context: ../business-layer
+      args: { APP: api-gateway }
+    environment:
+      <<: *business-env
       PORT: 3000
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
-      SERVICE_LAYER_URL: service-layer:50051
-      STORAGE_DIR: /data
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
-      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
-      EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
-      EMBED_DIM: ${EMBED_DIM:-1024}
-      CHAT_MODEL: ${CHAT_MODEL:-qwen3.5:4b}
-      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
-      MEDIA_WINDOW_SECONDS: ${MEDIA_WINDOW_SECONDS:-30}
-      VIDEO_SCENE_THRESHOLD: ${VIDEO_SCENE_THRESHOLD:-0.3}
-      VIDEO_MAX_KEYFRAMES: ${VIDEO_MAX_KEYFRAMES:-40}
-      MAX_PROMPT_IMAGES: ${MAX_PROMPT_IMAGES:-3}
-      WHISPER_URL: http://whisper:8000
-      WHISPER_MODEL: ${WHISPER_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
     ports:
       - "3000:3000"
     volumes:
       - storage:/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
-      - service-layer
-      - whisper
+      - knowledge-service
+      - conversation-service
+      - chat-service
+      - redis
     restart: unless-stopped
+
+  ingestion-worker:
+    build:
+      context: ../business-layer
+      args: { APP: ingestion-worker }
+    environment: *business-env
+    volumes:
+      - storage:/data
+    extra_hosts: *ollama-host
+    depends_on:
+      - knowledge-service
+      - whisper
+      - redis
+    restart: unless-stopped
+
+  chat-service:
+    build:
+      context: ../business-layer
+      args: { APP: chat-service }
+    environment:
+      <<: *business-env
+      CHAT_GRPC_PORT: 50053
+    volumes:
+      # Reads video keyframes to send them to the vision model.
+      - storage:/data
+    extra_hosts: *ollama-host
+    depends_on:
+      - knowledge-service
+      - conversation-service
+    restart: unless-stopped
+
+  # ---------- frontend ----------
 
   frontend:
     build:
       context: ../frontend
       args:
-        # The URL the *browser* uses to reach the Business Layer.
+        # The URL the *browser* uses to reach the api-gateway.
         API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000}
     ports:
       - "8080:80"
     depends_on:
-      - business-layer
+      - api-gateway
     restart: unless-stopped
 
 volumes:
   pgdata:
+  redisdata:
   hf-cache:
   storage:
