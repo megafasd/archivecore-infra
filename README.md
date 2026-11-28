@@ -84,7 +84,7 @@ Open http://localhost:8080. On first start, Postgres creates the two databases (
 
 ## What the demo shows
 
-**Knowledge base.** Drop in `.txt`, `.md`, `.pdf`, audio or video. Each file shows its pipeline stage live (queued, extracting, transcribing, captioning, embedding, ready). Opening a file shows its **chunk inspector**: every chunk's text, approximate token count, time range, keyframe, and the first values of its embedding vector.
+**Knowledge base.** Drop in `.txt`, `.md`, `.pdf`, audio or video. Each file shows its pipeline stage live (queued, extracting, transcribing, captioning, analyzing, embedding, ready). Opening a file shows its **chunk inspector**: every chunk's text, approximate token count, time range, keyframe, and the first values of its embedding vector.
 
 **Chat.** Answers stream token by token. Citation markers like `[1]` and the chips under an answer open the source; audio and video open at the cited timestamp. The **retrieved context** panel shows, for the selected answer, the search query actually used, every candidate chunk with its cosine similarity, its vector and full-text rank and fused score, whether it went into the prompt (and why not), and the real prompt and completion token counts from Ollama next to our own estimate.
 
@@ -114,10 +114,32 @@ Audio and video are turned into text before embedding, so a single index and a s
 1. Keyframes are taken at **scene changes**, not at a fixed rate, with at least one every 30 seconds and at most 40 per video. The cut threshold adapts to the video: a frame counts as a cut when it changes far more than the video's typical frame-to-frame change, which catches slide changes that a fixed film threshold misses.
 2. Whisper transcribes the audio track with timestamps.
 3. The vision model describes each keyframe and transcribes visible text, given the nearby narration as context.
-4. Each scene becomes a chunk: `Speech: … / On screen: …`, stored with its start and end time and keyframe path.
+4. Each scene becomes a chunk: `Speech: … / Delivery: … / Tone: … / On screen: …`, stored with its start and end time and keyframe path.
 5. At answer time the **real keyframes** of the best video hits are sent to the vision model with the text.
 
 So a question about something only said, or only shown on a slide, can both be answered and cited to the right moment.
+
+### How it was said
+
+Audio and video chunks can carry two extra lines, which are embedded and full-text indexed like the rest of the chunk:
+
+```
+# audio chunk
+<transcript window>
+Delivery: speaking fast, louder than usual, long pause (3 s) at 4:12
+Tone: negative, frustrated
+
+# video chunk
+Speech: <transcript>
+Delivery: …
+Tone: …
+On screen: <caption>
+```
+
+- **Delivery** ([`delivery.ts`](../business-layer/libs/ingestion/src/delivery.ts)) is measured from Whisper's word timestamps (speaking rate, pauses) and ffmpeg's per-second loudness, each compared with the recording's own median. Wording is descriptive only: "speaking fast", "quieter than usual", never "nervous".
+- **Tone** is the chat model's reading of the transcript text (sentiment and one emotion, via structured output). The audio itself is not analysed for emotion.
+- Unremarkable chunks get neither line, so ordinary speech does not pollute the index. Files ingested before this feature keep their old chunks until re-uploaded.
+- `WHISPER_PROMPT` lists names and jargon so Whisper spells them right, because a misheard name makes its chunk unfindable.
 
 ## Retrieval-augmented generation
 
@@ -174,6 +196,8 @@ See [`.env.example`](.env.example). The main knobs:
 | `RAG_TOP_K`, `RAG_MIN_SIMILARITY` | `6`, `0.45` | How many chunks are retrieved, and the relevance gate |
 | `VIDEO_SCENE_THRESHOLD`, `VIDEO_MAX_KEYFRAMES` | `0.3`, `40` | Scene detection |
 | `MAX_PROMPT_IMAGES` | `3` | Keyframes sent with one answer |
+| `WHISPER_PROMPT` | empty | Names and jargon Whisper should spell right, sent as `prompt` and `hotwords` |
+| `DELIVERY_ENABLED`, `SENTIMENT_ENABLED` | `true`, `true` | Add `Delivery:` and `Tone:` lines to audio and video chunks |
 | `WHISPER_TTL` | `0` | Seconds Whisper stays in VRAM after use |
 | `REDIS_HOST_PORT` | `6380` | Host port for Redis (containers always use `redis:6379`) |
 
