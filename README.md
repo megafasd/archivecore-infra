@@ -10,6 +10,7 @@ ai-test/
   frontend/         Flutter web (nginx)
   business-layer/   Nest monorepo: api-gateway, ingestion-worker, chat-service
   service-layer/    Nest monorepo: knowledge-service, conversation-service (Prisma)
+  common-proto/     the gRPC contracts and their generated TypeScript; a git submodule of both layers
 ```
 
 ## Architecture
@@ -39,7 +40,7 @@ Browser ── Flutter web (:8080)
 
 Rules the layout enforces:
 - **Database per service.** Each data service owns its database and its Prisma schema; no other service reads it. The only cross-service link, `documents.conversation_id`, is a plain id kept consistent by events.
-- **The business layer never touches a database.** All data goes through gRPC: [`knowledge.proto`](../service-layer/proto/knowledge.proto), [`conversation.proto`](../service-layer/proto/conversation.proto). `chat.proto` is internal to the business layer.
+- **The business layer never touches a database.** All data goes through gRPC: [`knowledge.proto`](../common-proto/proto/knowledge.proto), [`conversation.proto`](../common-proto/proto/conversation.proto). [`chat.proto`](../common-proto/proto/chat.proto) is internal to the business layer. All three live in [`common-proto`](../common-proto), a git submodule of both layers, which also holds the generated TypeScript, so neither layer runs protoc.
 - **The frontend only talks to api-gateway.**
 
 ### Events and jobs (Redis)
@@ -71,9 +72,15 @@ Prerequisites: Docker Desktop with NVIDIA GPU support, and [Ollama](https://olla
 ollama pull qwen3-embedding:0.6b
 ollama pull qwen3.5:4b
 
+# both layers take the gRPC contracts from the common-proto submodule
+git -C ../business-layer -c protocol.file.allow=always submodule update --init
+git -C ../service-layer -c protocol.file.allow=always submodule update --init
+
 cp .env.example .env
 docker compose up -d --build
 ```
+
+The submodule URL is a local path (`../common-proto`) until the repos have remotes, and git blocks local-file submodules unless `protocol.file.allow=always` is set for the command. A fresh clone works the same way: `git -c protocol.file.allow=always clone --recurse-submodules <path>/business-layer`.
 
 Open http://localhost:8080. On first start, Postgres creates the two databases ([`postgres/init`](postgres/init/01-databases.sql)) and each data service applies its Prisma migrations (`prisma migrate deploy`). The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
 
@@ -211,7 +218,7 @@ Resilience: `docker compose restart ingestion-worker` during a video ingest; the
 Calling a data service directly:
 
 ```
-docker run --rm -v "$PWD/../service-layer/proto:/proto" fullstorydev/grpcurl \
+docker run --rm -v "$PWD/../common-proto/proto:/proto" fullstorydev/grpcurl \
   -plaintext -import-path /proto -proto knowledge.proto host.docker.internal:50051 rag.knowledge.v1.HealthService/Check
 ```
 
