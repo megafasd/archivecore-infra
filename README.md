@@ -175,6 +175,17 @@ For each message, in chat-service ([`chat.service.ts`](../business-layer/apps/ch
 5. **Assemble** the prompt within the token budget, with numbered excerpts.
 6. **Stream** the answer to api-gateway over gRPC (and on to the browser over SSE), then store it in conversation-service with its citations and real token counts. Citation numbers that point at no excerpt are removed before saving.
 
+### When the transcript is wrong
+
+Automatic transcripts get things wrong, especially songs. Four things keep a misheard line from overruling the user:
+
+- **The system prompt** says transcripts can be misheard, that the user's corrections and statements about a file win over an excerpt, and that details must never carry over from one file to another.
+- **Low-confidence lines.** A media chunk whose average Whisper confidence (`exp(avg_logprob)`) is below `WHISPER_LOW_CONFIDENCE` (0.7) gets `Transcript: low confidence, may contain mishearings` ([`confidence.ts`](../business-layer/libs/ingestion/src/confidence.ts)). It is a weak hint: this server scores whole 30 s windows, and Whisper can be confidently wrong. In the test song, the misheard "top of my lip" sat in a window scoring 0.78, while a garbled verse (0.67) was flagged. Clean speech scored 0.75 and up.
+- **A note per file**, set in the chunk inspector ("Artist: Ivo Brandt"). It is shown to the model under the file's first excerpt as `Note from the user about this file: …`, and the prompt treats it as authoritative. It is not itself searchable.
+- **Correcting a chunk** in the chunk inspector. The new text is re-embedded and stored (`PATCH /chunks/:id`); full-text search follows automatically, and the model sees the excerpt marked "(transcript corrected by the user)". Re-uploading a file loses its corrections.
+
+Files sent with a message are recorded on that message and shown on it, so the composer only lists files not yet sent.
+
 ## Verification
 
 ```
@@ -221,6 +232,7 @@ See [`.env.example`](.env.example). The main knobs:
 | `MAX_PROMPT_IMAGES` | `3` | Keyframes sent with one answer |
 | `WHISPER_PROMPT` | empty | Names and jargon Whisper should spell right, sent as `prompt` and `hotwords` |
 | `WHISPER_FILTER_HALLUCINATIONS` | `true` | Drop text Whisper invented over noise or music before it is indexed |
+| `WHISPER_LOW_CONFIDENCE` | `0.7` | Media chunks below this transcript confidence get a "Transcript: low confidence" line; `0` turns it off |
 | `DELIVERY_ENABLED`, `SENTIMENT_ENABLED` | `true`, `true` | Add `Delivery:` and `Tone:` lines to audio and video chunks |
 | `WHISPER_TTL` | `0` | Seconds Whisper stays in VRAM after use |
 | `REDIS_HOST_PORT` | `6380` | Host port for Redis (containers always use `redis:6379`) |
@@ -233,3 +245,5 @@ See [`.env.example`](.env.example). The main knobs:
 - A 4B model sometimes answers without writing citation markers; the UI then lists the chunks it was given as its sources. With no context it may also make up an answer.
 - `prisma migrate dev` reports drift for the HNSW index and the generated `tsvector` column, which Prisma's schema cannot express; `migrate deploy` (used by the containers) is unaffected.
 - Scanned PDFs (images without a text layer) are not OCR'd.
+- The relevance gate looks only at cosine similarity, so a question worded loosely ("what is the leave policy in this file?") can miss a file that full-text search ranks first, even a file sent with that very message.
+- The hallucination filter treats a sung chorus repeated inside one segment as a loop and drops it.
