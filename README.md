@@ -178,12 +178,16 @@ For each message, in chat-service ([`chat.service.ts`](../business-layer/apps/ch
 
 ### When the transcript is wrong
 
-Automatic transcripts get things wrong, especially songs. Four things keep a misheard line from overruling the user:
+Automatic transcripts get things wrong, especially songs. These keep a misheard line from overruling the user:
 
 - **The system prompt** says transcripts can be misheard, that the user's corrections and statements about a file win over an excerpt, and that details must never carry over from one file to another.
 - **Low-confidence lines.** A media chunk whose average Whisper confidence (`exp(avg_logprob)`) is below `WHISPER_LOW_CONFIDENCE` (0.7) gets `Transcript: low confidence, may contain mishearings` ([`confidence.ts`](../business-layer/libs/ingestion/src/confidence.ts)). It is a weak hint: this server scores whole 30 s windows, and Whisper can be confidently wrong. In the test song, the misheard "top of my lip" sat in a window scoring 0.78, while a garbled verse (0.67) was flagged. Clean speech scored 0.75 and up.
 - **A note per file**, set in the chunk inspector ("Artist: Ivo Brandt"). It is shown to the model under the file's first excerpt as `Note from the user about this file: …`, and the prompt treats it as authoritative. It is not itself searchable.
-- **Correcting a chunk** in the chunk inspector. The new text is re-embedded and stored (`PATCH /chunks/:id`); full-text search follows automatically, and the model sees the excerpt marked "(transcript corrected by the user)". Re-uploading a file loses its corrections.
+- **Correcting in the chat** ([`correction.ts`](../business-layer/libs/chat/src/correction.ts)). The condense step also returns `wrong`/`right` when the message corrects a file ("the actual line is 'top of my lip'") and `fact` when it states one ("it's by Ivo Brandt"). The answer to that message is told the correction directly. chat-service then looks for the misheard words in the chunks the previous answer cited and in up to 3 related files: it compares stretches of the text to the corrected wording by characters, and keeps the best fit across chunks (a repeated chorus line counts every time). The proposed edits arrive as a `correction` event and appear as a card under the answer, with the old words struck through. **Nothing changes until the user clicks Save** (`POST /chunks/:id/replace`; 409 if the text changed meanwhile); a fact is offered as "Save as note". Two guards drop what the model invents: the corrected wording must appear in the user's message, and so must a fact's value.
+  Measured on the test song (6 corrections in different phrasings, 6 ordinary follow-ups, full pipeline, two runs): 6/6 and 4/6 corrections detected, no false alarms, and every proposed edit was the right line. Putting the correction fields first in the structured-output schema took detection from 2/6 to 6/6 in isolation; adding example phrasings to the prompt made it worse. Misses are subtle phrasings ("the lyric says …"), so there is a fallback:
+- **Correcting a chunk by hand**: "Correct this text" and "Edit note" in the source viewer (opened from a citation), or the edit button in the chunk inspector. The new text is re-embedded and stored (`PATCH /chunks/:id`); full-text search follows automatically, and the model sees the excerpt marked "(transcript corrected by the user)".
+
+Limits: unsaved correction cards are not stored, so a reload drops them (repeat the correction or use the fallback); only wording is fixed, not timestamps; a correction belongs to one stored copy of a file, and re-uploading the file loses it.
 
 Files sent with a message are recorded on that message and shown on it, so the composer only lists files not yet sent.
 
