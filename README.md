@@ -151,7 +151,17 @@ On screen: <caption>
 What the guards cannot handle:
 - **Several speakers.** A meeting or interview is compared against one blended baseline, so a naturally fast or quiet person gets flagged. Fixing this needs speaker separation, which this stack does not have.
 - **Sung lyrics** count as words, so a song passes the speech guards.
-- **Whisper hallucinating over long non-speech.** Over a long stretch of noise or music, Whisper can invent text, typically repeating the last sentence or the `WHISPER_PROMPT` terms. Those fake words defeat the guards and end up in the index. Whisper's voice-activity filter (`vad_filter`) stopped this on a noise clip but introduced a repeated phrase on a clean recording, so it is off.
+- **Invented text that does not repeat.** See below: a single plausible phrase Whisper makes up over noise ("Thanks for watching!") is not caught.
+
+**Hallucination filter.** Over long noise or music, Whisper can invent text: a phrase looped inside a segment, the last real sentence repeated segment after segment, or segments timed after the audio ends (with `WHISPER_PROMPT` set, the loops tend to be the prompt terms). Such text would be indexed and searched like speech, so [`hallucination.ts`](../business-layer/libs/ingestion/src/hallucination.ts) drops it before chunking, together with the segment's own words:
+
+| Rule | Catches |
+|---|---|
+| The segment's own text compresses more than 2.4× (Whisper's own failure threshold) | Loops inside one segment |
+| Same text as the previous segment, at least 3 words | A sentence repeated as segment after segment (the first stays) |
+| Starts after the audio's duration | Segments timed past the end |
+
+The server's own scores are not used: `no_speech_prob` was 0 even on pure noise, and its `compression_ratio` covers a whole 30 s window, so real speech sharing a window with a loop would be lost. Whisper's voice-activity filter (`vad_filter`) stopped one hallucination but caused another on a clean recording, so it stays off. Not caught: a single invented phrase that does not repeat, and genuine word-for-word back-to-back repeats of 3+ words or a song chorus (the repeat is dropped). Dropped segments are logged by ingestion-worker; `WHISPER_FILTER_HALLUCINATIONS=false` turns the filter off.
 - `WHISPER_PROMPT` lists names and jargon so Whisper spells them right, because a misheard name makes its chunk unfindable.
 
 ## Retrieval-augmented generation
@@ -210,6 +220,7 @@ See [`.env.example`](.env.example). The main knobs:
 | `VIDEO_SCENE_THRESHOLD`, `VIDEO_MAX_KEYFRAMES` | `0.3`, `40` | Scene detection |
 | `MAX_PROMPT_IMAGES` | `3` | Keyframes sent with one answer |
 | `WHISPER_PROMPT` | empty | Names and jargon Whisper should spell right, sent as `prompt` and `hotwords` |
+| `WHISPER_FILTER_HALLUCINATIONS` | `true` | Drop text Whisper invented over noise or music before it is indexed |
 | `DELIVERY_ENABLED`, `SENTIMENT_ENABLED` | `true`, `true` | Add `Delivery:` and `Tone:` lines to audio and video chunks |
 | `WHISPER_TTL` | `0` | Seconds Whisper stays in VRAM after use |
 | `REDIS_HOST_PORT` | `6380` | Host port for Redis (containers always use `redis:6379`) |
