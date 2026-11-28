@@ -81,6 +81,18 @@ services:
       - whisper
     restart: unless-stopped
 
+  frontend:
+    build:
+      context: ../frontend
+      args:
+        # The URL the *browser* uses to reach the Business Layer.
+        API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000}
+    ports:
+      - "8080:80"
+    depends_on:
+      - business-layer
+    restart: unless-stopped
+
 volumes:
   pgdata:
   hf-cache:
