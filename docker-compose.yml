@@ -31,6 +31,51 @@ services:
               count: all
               capabilities: [gpu]
 
+  service-layer:
+    build: ../service-layer
+    environment:
+      GRPC_PORT: 50051
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER:-rag}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-rag}
+      DB_NAME: ${POSTGRES_DB:-rag}
+      EMBED_DIM: ${EMBED_DIM:-1024}
+    ports:
+      - "50051:50051"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  business-layer:
+    build: ../business-layer
+    environment:
+      PORT: 3000
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      SERVICE_LAYER_URL: service-layer:50051
+      STORAGE_DIR: /data
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
+      EMBED_DIM: ${EMBED_DIM:-1024}
+      CHAT_MODEL: ${CHAT_MODEL:-qwen3.5:4b}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
+      MEDIA_WINDOW_SECONDS: ${MEDIA_WINDOW_SECONDS:-30}
+      WHISPER_URL: http://whisper:8000
+      WHISPER_MODEL: ${WHISPER_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
+    ports:
+      - "3000:3000"
+    volumes:
+      - storage:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - service-layer
+      - whisper
+    restart: unless-stopped
+
 volumes:
   pgdata:
   hf-cache:
+  storage:
