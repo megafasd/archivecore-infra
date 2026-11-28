@@ -19,6 +19,9 @@ services:
 
   whisper:
     image: ghcr.io/speaches-ai/speaches:${WHISPER_IMAGE_TAG:-latest-cuda}
+    environment:
+      # Seconds a model stays loaded after use; 0 frees VRAM for the vision model right away.
+      WHISPER__TTL: ${WHISPER_TTL:-0}
     ports:
       - "8000:8000"
     volumes:
@@ -62,6 +65,9 @@ services:
       CHAT_MODEL: ${CHAT_MODEL:-qwen3.5:4b}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
       MEDIA_WINDOW_SECONDS: ${MEDIA_WINDOW_SECONDS:-30}
+      VIDEO_SCENE_THRESHOLD: ${VIDEO_SCENE_THRESHOLD:-0.3}
+      VIDEO_MAX_KEYFRAMES: ${VIDEO_MAX_KEYFRAMES:-40}
+      MAX_PROMPT_IMAGES: ${MAX_PROMPT_IMAGES:-3}
       WHISPER_URL: http://whisper:8000
       WHISPER_MODEL: ${WHISPER_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
     ports:
