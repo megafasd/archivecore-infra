@@ -139,6 +139,19 @@ On screen: <caption>
 - **Delivery** ([`delivery.ts`](../business-layer/libs/ingestion/src/delivery.ts)) is measured from Whisper's word timestamps (speaking rate, pauses) and ffmpeg's per-second loudness, each compared with the recording's own median. Wording is descriptive only: "speaking fast", "quieter than usual", never "nervous".
 - **Tone** is the chat model's reading of the transcript text (sentiment and one emotion, via structured output). The audio itself is not analysed for emotion.
 - Unremarkable chunks get neither line, so ordinary speech does not pollute the index. Files ingested before this feature keep their old chunks until re-uploaded.
+
+**Guards for generic files.** Delivery assumes a person talking, so three guards keep it quiet when the sound is something else:
+
+| Guard | Rule | Prevents |
+|---|---|---|
+| Mostly not speech | A chunk gets no Delivery line when talk (words plus gaps under 5 s) is under half of its *audible* time. Silence does not count against it. | "Louder than usual" or "long pause" describing a music bed, noise or B-roll |
+| Video cuts | A gap between words that spans a detected scene cut is not a pause | An edit between two takes reported as "long pause" |
+| Little speech | Files under 60 words per minute get no Delivery lines at all | Notes on a mostly silent screen recording or a sound clip |
+
+What the guards cannot handle:
+- **Several speakers.** A meeting or interview is compared against one blended baseline, so a naturally fast or quiet person gets flagged. Fixing this needs speaker separation, which this stack does not have.
+- **Sung lyrics** count as words, so a song passes the speech guards.
+- **Whisper hallucinating over long non-speech.** Over a long stretch of noise or music, Whisper can invent text, typically repeating the last sentence or the `WHISPER_PROMPT` terms. Those fake words defeat the guards and end up in the index. Whisper's voice-activity filter (`vad_filter`) stopped this on a noise clip but introduced a repeated phrase on a clean recording, so it is off.
 - `WHISPER_PROMPT` lists names and jargon so Whisper spells them right, because a misheard name makes its chunk unfindable.
 
 ## Retrieval-augmented generation
