@@ -31,7 +31,7 @@ x-business-env: &business-env
   RAG_MIN_SIMILARITY: ${RAG_MIN_SIMILARITY:-0.45}
   RAG_KEYWORD_KEEP: ${RAG_KEYWORD_KEEP:-3}
   TOKEN_SAFETY_MARGIN: ${TOKEN_SAFETY_MARGIN:-0.12}
-  # Optional reranker (the "rerank" profile). Off or down: the cutoffs above decide.
+  # Reranker (README "Reranker"): on with RERANK_ENABLED=true and COMPOSE_PROFILES=rerank. Off or down: the cutoffs above decide.
   RERANK_ENABLED: ${RERANK_ENABLED:-false}
   RERANK_URL: http://reranker:80
   RERANK_MIN_SCORE: ${RERANK_MIN_SCORE:-0.2}
@@ -103,7 +103,7 @@ services:
               capabilities: [gpu]
 
   # Cross-encoder reranker (Hugging Face text-embeddings-inference), optional:
-  #   docker compose --profile rerank up -d   and   RERANK_ENABLED=true
+  #   COMPOSE_PROFILES=rerank and RERANK_ENABLED=true in .env (both in .env.example)
   # On the CPU, so the GPU stays with Ollama and Whisper.
   reranker:
     image: ghcr.io/huggingface/text-embeddings-inference:${RERANK_IMAGE_TAG:-cpu-1.10}

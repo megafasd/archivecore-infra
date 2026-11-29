@@ -100,7 +100,7 @@ ollama pull qwen3.5:4b        # optional: ollama pull qwen3.5:9b, see Models
 git -C ../business-layer -c protocol.file.allow=always submodule update --init
 git -C ../service-layer -c protocol.file.allow=always submodule update --init
 
-cp .env.example .env
+cp .env.example .env     # turns the reranker on (COMPOSE_PROFILES=rerank, RERANK_ENABLED=true); see Reranker
 docker compose up -d --build
 ```
 
@@ -115,6 +115,7 @@ Open http://localhost:8080. On every start, the one-off `db-schema` container ru
   - Ollama
   - the connected ingestion workers and queued jobs
   - Whisper
+  - the reranker (`reranker`; reported, but not counted towards `ok`)
 - **API docs:** Swagger UI is at http://localhost:3000/rag/api.
 - **Redis** is published on host port **6380** (6379 is often taken by other projects).
 - **No GPU for Whisper:** set `WHISPER_IMAGE_TAG=latest-cpu` in `.env`.
@@ -273,15 +274,59 @@ After adding a migration to `../rag-db-schema`, apply it with `docker compose bu
 
 ## Reranker
 
-Optional, for a better relevance gate than cosine similarity:
+A cross-encoder that reads the question and each candidate passage together and scores how well the passage answers it. It replaces the cosine and keyword cutoffs as the relevance gate (see [Retrieval-augmented generation](#retrieval-augmented-generation), step 4). It runs in the `reranker` service: [Hugging Face text-embeddings-inference](https://github.com/huggingface/text-embeddings-inference) (TEI) on the CPU, with `cross-encoder/ms-marco-MiniLM-L-12-v2`. The GPU stays with Ollama and Whisper.
+
+### Setup
+
+Two settings in `.env`, both in `.env.example`:
 
 ```
-docker compose --profile rerank up -d reranker    # first start downloads the model (~1 GB)
-# in .env: RERANK_ENABLED=true, then
-docker compose up -d business-layer
+COMPOSE_PROFILES=rerank   # docker compose up starts the reranker service too
+RERANK_ENABLED=true       # the business layer uses it
 ```
 
-It runs on the CPU, so the GPU stays with Ollama and Whisper. Measured here (20 passages of up to ~400 tokens, 12 CPU threads): `ms-marco-MiniLM-L-12-v2` took 0.4–1.0 s and scored answering passages ~1.00 against ≤0.01 for the rest. The multilingual `BAAI/bge-reranker-v2-m3` separated them as well but took 17–23 s on the CPU, always past the 10 s timeout; use it (`RERANK_MODEL`) only with a GPU image (`RERANK_IMAGE_TAG`) and enough free VRAM. MiniLM is English-only and reads at most 512 tokens per passage. `/rag/v1/health` shows it under `reranker`; when it is down, answers fall back to the similarity and keyword cutoffs, so it does not make the stack unhealthy. Calibrate `RERANK_MIN_SCORE` with `scripts/ask.mjs`: ask questions the files answer and a few unrelated ones, and pick a score between the two groups (the retrieval output shows each hit's `rerankScore`).
+Then `docker compose up -d`. The first start downloads the model (about 130 MB) into the `tei-cache` volume and takes a minute; later starts take seconds. Check it:
+
+```
+curl http://127.0.0.1:8001/health                  # the reranker itself (200 when ready)
+curl http://localhost:3000/rag/v1/health           # "reranker": {"enabled": true, "ok": true, ...}
+docker compose logs business-layer | grep -i rerank   # "reranked 20 in 600 ms" per question
+```
+
+The retrieval panel (Developer mode) then shows each hit's rerank score, the threshold says "Reranked", and kept hits say why.
+
+### Turning it off and on
+
+- **Off:** set `RERANK_ENABLED=false`, then `docker compose up -d business-layer`. To also free its memory (about 330 MB), remove `rerank` from `COMPOSE_PROFILES` and run `docker compose stop reranker`.
+- **On again:** set both settings back and run `docker compose up -d`.
+- `RERANK_ENABLED` decides; the container alone changes nothing. With `RERANK_ENABLED=true` and the container stopped, every answer falls back to the cutoffs (one warning per question in the business-layer log).
+
+### When to use it
+
+Use it by default. Measured on this library: without it, a question about one ticket also put a bank statement chunk (cosine 0.452) and an unrelated scan into the prompt; with it, only the ticket log went in. Asked about one page of a report, it kept only that page. Fewer stray excerpts mean a shorter prompt and less for a small model to mix up, and the gap grows with the library. It costs about 0.5–1 s per question and about 330 MB of RAM.
+
+Turn it off, or change the model, when:
+- **The material or the questions are not in English.** MiniLM is English-only: it scores a correct passage in another language near 0 and drops it. Use `RERANK_MODEL=BAAI/bge-reranker-v2-m3` (multilingual) instead, but only with a GPU image (`RERANK_IMAGE_TAG`, e.g. a `cuda-` or `89-` tag of TEI) and about 1.2 GB of free VRAM. On the CPU it took 17–23 s per question here, past the timeout every time.
+- **The log keeps saying "reranker unavailable".** Every answer then waits for the timeout (`RERANK_TIMEOUT_SECONDS`, 10 s) before falling back. Fix the container or turn it off.
+- **You are tuning search.** With it off, the panel shows the plain similarity and keyword decisions, which are easier to reason about.
+- **The library is a handful of short files.** The cutoffs already pick the right chunks; the reranker only adds latency.
+
+### Settings
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RERANK_ENABLED` | `false` in compose, `true` in `.env.example` | Use the reranker |
+| `COMPOSE_PROFILES` | `rerank` in `.env.example` | Start the `reranker` service with the stack |
+| `RERANK_MODEL` | `cross-encoder/ms-marco-MiniLM-L-12-v2` | Any TEI reranker; a new model downloads on the next start |
+| `RERANK_IMAGE_TAG` | `cpu-1.10` | TEI image; a GPU tag for a large model |
+| `RERANK_MIN_SCORE` | `0.2` | Score (0..1) a passage needs, unless it is from a file the user pointed at |
+| `RERANK_CANDIDATES` | `20` | Passages fetched for it to choose `RAG_TOP_K` from; latency grows with it |
+| `RERANK_TIMEOUT_SECONDS` | `10` | Longest wait before falling back to the cutoffs |
+| `RERANK_HOST_PORT` | `8001` | Host port (127.0.0.1 only) |
+
+**Calibrating `RERANK_MIN_SCORE`** (after changing the model): run `node scripts/ask.mjs` in `../business-layer` with questions your files answer and a few unrelated ones, and pick a score between the two groups. The output shows each hit's `rerankScore`. MiniLM gave answering passages ~1.00 and the rest ≤0.01, so 0.2 has a wide margin.
+
+**Files the user points at** (sent with the message, or named in it) are never filtered by the reranker: such a file's chunks always go in, as without it.
 
 ## Re-indexing
 
@@ -299,7 +344,7 @@ See [`.env.example`](.env.example). The main knobs:
 | `MEDIA_WINDOW_SECONDS` | `30` | Longest span of audio or video per chunk |
 | `RAG_TOP_K`, `RAG_MIN_SIMILARITY` | `6`, `0.45` | How many chunks are retrieved, and the relevance gate |
 | `RAG_KEYWORD_KEEP` | `3` | Without the reranker, the best this many full-text matches also pass the gate |
-| `RERANK_ENABLED`, `RERANK_MIN_SCORE`, `RERANK_CANDIDATES` | `false`, `0.2`, `20` | The cross-encoder gate; start the `rerank` profile too (see "Reranker") |
+| `RERANK_ENABLED`, `COMPOSE_PROFILES` | `true`, `rerank` (in `.env.example`) | The cross-encoder gate and its service; all settings under [Reranker](#reranker) |
 | `TOKEN_SAFETY_MARGIN` | `0.12` | Share of the prompt budget held back for tokenizer differences |
 | `OCR_MAX_PAGES` | `100` | Scanned PDF pages read by the vision model, per document |
 | `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_STREAM_IDLE_SECONDS` | `120`, `60` | A stuck model call fails instead of blocking the queue or a chat |
