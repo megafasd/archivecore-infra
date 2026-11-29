@@ -131,7 +131,7 @@ Open http://localhost:8080. On every start, the one-off `db-schema` container ru
 
 **Chat.** Answers stream token by token. Citation markers like `[1]` and the chips under an answer open the source; audio and video open at the cited timestamp. When the model writes no markers (small models often do not), the chips list every source it was given. Citations of PDFs show their page. The **retrieved context** panel shows, for the selected answer, the search query actually used, every candidate chunk with its cosine similarity, its vector and full-text rank, fused score and reranker score, whether it went into the prompt and why (a file you sent, the reranker, similarity, or an exact-word match) or why not, whether a correction from this chat was read into it, and the real prompt and completion token counts from Ollama next to our own estimate.
 
-Files attached inside a chat are searchable only in that chat. A message is held, not sent, when a file sent with it could not be processed: send it anyway (the model is then told the file could not be read) or take it back.
+Files attached inside a chat are searchable only in that chat. A message is held, not sent, when a file sent with it could not be processed: send it anyway (the model is then told the file could not be read) or take it back. A question with files sent or named in it is about those files: the chat's other attachments are left out, and only their pictures go to the model ("which song fits this picture" with a photo attached is about that photo, not an earlier one).
 
 ## Tokens
 
