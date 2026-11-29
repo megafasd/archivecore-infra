@@ -26,12 +26,30 @@ x-business-env: &business-env
   VIDEO_SCENE_THRESHOLD: ${VIDEO_SCENE_THRESHOLD:-0.3}
   VIDEO_MAX_KEYFRAMES: ${VIDEO_MAX_KEYFRAMES:-40}
   MAX_PROMPT_IMAGES: ${MAX_PROMPT_IMAGES:-3}
+  OCR_MAX_PAGES: ${OCR_MAX_PAGES:-100}
   RAG_TOP_K: ${RAG_TOP_K:-6}
   RAG_MIN_SIMILARITY: ${RAG_MIN_SIMILARITY:-0.45}
+  RAG_KEYWORD_KEEP: ${RAG_KEYWORD_KEEP:-3}
+  TOKEN_SAFETY_MARGIN: ${TOKEN_SAFETY_MARGIN:-0.12}
+  # Optional reranker (the "rerank" profile). Off or down: the cutoffs above decide.
+  RERANK_ENABLED: ${RERANK_ENABLED:-false}
+  RERANK_URL: http://reranker:80
+  RERANK_MIN_SCORE: ${RERANK_MIN_SCORE:-0.2}
+  RERANK_CANDIDATES: ${RERANK_CANDIDATES:-20}
+  OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120}
+  OLLAMA_STREAM_IDLE_SECONDS: ${OLLAMA_STREAM_IDLE_SECONDS:-60}
+  WHISPER_TIMEOUT_SECONDS: ${WHISPER_TIMEOUT_SECONDS:-1800}
+  FFMPEG_TIMEOUT_SECONDS: ${FFMPEG_TIMEOUT_SECONDS:-900}
+  RERANK_TIMEOUT_SECONDS: ${RERANK_TIMEOUT_SECONDS:-10}
 
 x-ollama-host: &ollama-host
   # Ollama runs on the host, not in compose.
   - "host.docker.internal:host-gateway"
+
+# Published ports listen on this machine only. The app (frontend and business
+# layer) can be opened to the network with BIND_ADDRESS=0.0.0.0; the data
+# stores, Whisper and the gRPC service layer stay local, since none of them
+# has authentication.
 
 services:
   # ---------- infrastructure ----------
@@ -43,7 +61,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag}
       POSTGRES_DB: ${POSTGRES_DB:-rag}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -58,7 +76,7 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       # Host port 6380: 6379 is often taken by other local projects. Containers use redis:6379.
-      - "${REDIS_HOST_PORT:-6380}:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6380}:6379"
     volumes:
       - redisdata:/data
     healthcheck:
@@ -73,7 +91,7 @@ services:
       # Seconds a model stays loaded after use; 0 frees VRAM for the vision model right away.
       WHISPER__TTL: ${WHISPER_TTL:-0}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - hf-cache:/home/ubuntu/.cache/huggingface/hub
     deploy:
@@ -83,6 +101,24 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
+  # Cross-encoder reranker (Hugging Face text-embeddings-inference), optional:
+  #   docker compose --profile rerank up -d   and   RERANK_ENABLED=true
+  # On the CPU, so the GPU stays with Ollama and Whisper.
+  reranker:
+    image: ghcr.io/huggingface/text-embeddings-inference:${RERANK_IMAGE_TAG:-cpu-1.10}
+    profiles: ["rerank"]
+    command: ["--model-id", "${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}", "--max-client-batch-size", "64"]
+    ports:
+      - "127.0.0.1:${RERANK_HOST_PORT:-8001}:80"
+    volumes:
+      - tei-cache:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:80/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+    restart: unless-stopped
 
   # ---------- database schema (rag-db-schema: Liquibase, runs once and exits) ----------
 
@@ -111,7 +147,7 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
     ports:
-      - "50051:50051"
+      - "127.0.0.1:50051:50051"
     depends_on:
       # Starts only after the schema is applied successfully.
       db-schema: { condition: service_completed_successfully }
@@ -127,10 +163,12 @@ services:
       <<: *business-env
       PORT: 3000
       API_PREFIX: ${API_PREFIX:-rag}
-      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      # The frontend's origin. Set it to * (or add the origin, comma-separated) for
+      # `flutter run`, which serves the app on another port.
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8080,http://127.0.0.1:8080}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
     ports:
-      - "3000:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:3000:3000"
     volumes:
       # Uploads, keyframes and ingestion scratch space.
       - storage:/data
@@ -150,13 +188,14 @@ services:
         # The URL the *browser* uses to reach the business layer, including /{API_PREFIX}/v1.
         API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000/rag/v1}
     ports:
-      - "8080:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:8080:80"
     depends_on:
       - business-layer
     restart: unless-stopped
 
 volumes:
   pgdata:
+  tei-cache:
   redisdata:
   hf-cache:
   storage:

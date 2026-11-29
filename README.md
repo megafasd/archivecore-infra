@@ -207,11 +207,11 @@ The server's own scores are not used: `no_speech_prob` was 0 even on pure noise,
 For each message, in the business layer chat module ([`chat.service.ts`](../business-layer/src/app/modules/chat/domain/services/chat.service.ts)):
 
 1. **Condense.** A follow-up like "and who runs it?" is rewritten into a standalone query using the conversation.
-2. **Embed** the query.
+2. **Embed** the query, and the message as typed when it differs (**re-querying**: a rewrite can drop the very word that matches; the two result lists are fused with RRF). Chunks were embedded with their file name in front (`File: <name>`), so a question that names an item finds its chunks.
 3. **Hybrid search** in the service layer ([`chunk.repository.ts`](../service-layer/src/app/modules/knowledge-domain/chunk/domain/repositories/chunk.repository.ts)): nearest chunks by cosine distance through the HNSW index, plus a full-text search, fused with **Reciprocal Rank Fusion** ([`rrf.util.ts`](../service-layer/src/app/modules/knowledge-domain/chunk/domain/utils/rrf.util.ts)), `score = Σ 1/(60 + rank)`. Vector search finds paraphrases; full-text search finds exact names, codes and numbers that embeddings blur. Scope: the shared library plus only this conversation's attachments.
-4. **Relevance gate.** Chunks below a cosine similarity of 0.45 are dropped. If nothing is left, the model answers from general knowledge and is told not to cite anything. This is how "use the uploads only when necessary" is enforced.
+4. **Relevance gate** ([`relevance.util.ts`](../business-layer/src/app/modules/chat/domain/utils/relevance.util.ts)). With the optional **reranker** (a cross-encoder, `BAAI/bge-reranker-v2-m3` on TEI), 20 candidates are scored against the question and those at `RERANK_MIN_SCORE` or above are kept, best first. Without it (off or down), a chunk is kept when its cosine similarity is at least 0.45 **or** it is among the 3 best full-text matches: an exact code or name that only full-text search found used to fall under the cosine cutoff. If nothing is left, the model answers from general knowledge and is told not to cite anything. This is how "use the uploads only when necessary" is enforced.
    **Except for files the user points at** ([`focus.util.ts`](../business-layer/src/app/modules/chat/domain/utils/focus.util.ts)): files sent with the message, or a recently sent file the follow-up refers to ("summarize this file", "who sings it?"). Their best 3 chunks, from a search limited to those files, skip the cutoff and come first, and the prompt names the file the question is about. Which file a follow-up refers to is decided by the condense step, which returns `{query, file}` as structured output over the chat's recently sent file names. Similarity alone cannot make this call: "summarize this file" scored 0.29 against the file, an unrelated "write a haiku" 0.36.
-5. **Assemble** the prompt within the token budget, with numbered excerpts.
+5. **Assemble** the prompt within the token budget (minus a 12% safety margin, since tokens are counted with a GPT tokenizer), with numbered excerpts fenced in `<excerpts>`. Pictures (video keyframes, image items) go only to excerpts that are used, best first, up to 3, and each excerpt header says `[image k attached]`. This chat's corrections of library items are read into the excerpts (see below).
 6. **Stream** the answer to the browser over SSE, then store it in the service layer with its citations and real token counts. Citation numbers that point at no excerpt are removed before saving.
 
 ### When the transcript is wrong
@@ -221,11 +221,12 @@ Automatic transcripts get things wrong, especially songs. These keep a misheard 
 - **The system prompt** says transcripts can be misheard, that the user's corrections and statements about a file win over an excerpt, and that details must never carry over from one file to another.
 - **Low-confidence lines.** A media chunk whose average Whisper confidence (`exp(avg_logprob)`) is below `WHISPER_LOW_CONFIDENCE` (0.7) gets `Transcript: low confidence, may contain mishearings` ([`confidence.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/confidence.util.ts)). It is a weak hint: this server scores whole 30 s windows, and Whisper can be confidently wrong. In the test song, the misheard "top of my lip" sat in a window scoring 0.78, while a garbled verse (0.67) was flagged. Clean speech scored 0.75 and up.
 - **A note per file**, set in the chunk inspector ("Artist: Ivo Brandt"). It is shown to the model under the file's first excerpt as `Note from the user about this file: …`, and the prompt treats it as authoritative. It is not itself searchable.
-- **Correcting in the chat** ([`correction.util.ts`](../business-layer/src/app/modules/chat/domain/utils/correction.util.ts)). The condense step also returns `wrong`/`right` when the message corrects a file ("the actual line is 'top of my lip'") and `fact` when it states one ("it's by Ivo Brandt"). The answer to that message is told the correction directly. The chat module then looks for the misheard words in the chunks the previous answer cited and in up to 3 related files: it compares stretches of the text to the corrected wording by characters, and keeps the best fit across chunks (a repeated chorus line counts every time). The proposed edits arrive as a `correction` event and appear as a card under the answer, with the old words struck through. **Nothing changes until the user clicks Save** (`POST /chunks/:id/replace`; 409 if the text changed meanwhile); a fact is offered as "Save as note". Two guards drop what the model invents: the corrected wording must appear in the user's message, and so must a fact's value.
+- **Correcting in the chat** ([`correction.util.ts`](../business-layer/src/app/modules/chat/domain/utils/correction.util.ts)). The condense step also returns `wrong`/`right` when the message corrects a file ("the actual line is 'top of my lip'") and `fact` when it states one ("it's by Ivo Brandt"). The answer to that message is told the correction directly. The chat module then looks for the misheard words in the chunks the previous answer cited and in up to 3 related files: it compares stretches of the text to the corrected wording by characters, and keeps the best fit across chunks (a repeated chorus line counts every time). The proposed edits arrive as a `correction` event and appear as a card under the answer, with the old words struck through. In Developer mode nothing changes until the user clicks Save; in Normal mode a confident correction is applied at once, with Undo. A fact is offered as "Save as note".
+  **Where a correction goes:** a file attached to this chat is edited at exactly the matched occurrences (`POST /chunks/:id/replace` with their offsets; compare-and-set, 409 if the text changed meanwhile), and Undo puts those occurrences back. A **library** file, which every chat searches, is never edited from a chat: the correction becomes an **override** for this conversation only (`/conversations/:id/overrides`), read into the excerpt whenever this chat's prompt is built, while other chats still see the original. The keyword search also looks for the stored (misheard) wording when a question uses the corrected one, so the chunk is still found. Two guards drop what the model invents: the corrected wording must appear in the user's message, and so must a fact's value.
   Measured on the test song (6 corrections in different phrasings, 6 ordinary follow-ups, full pipeline, two runs): 6/6 and 4/6 corrections detected, no false alarms, and every proposed edit was the right line. Putting the correction fields first in the structured-output schema took detection from 2/6 to 6/6 in isolation; adding example phrasings to the prompt made it worse. Misses are subtle phrasings ("the lyric says …"), so there is a fallback:
 - **Correcting a chunk by hand**: "Correct this text" and "Edit note" in the source viewer (opened from a citation), or the edit button in the chunk inspector. The new text is re-embedded and stored (`PATCH /chunks/:id`); full-text search follows automatically, and the model sees the excerpt marked "(transcript corrected by the user)".
 
-Limits: unsaved correction cards are not stored, so a reload drops them (repeat the correction or use the fallback); only wording is fixed, not timestamps; a correction belongs to one stored copy of a file, and re-uploading the file loses it.
+Limits: unsaved correction cards are not stored, so a reload drops them (repeat the correction or use the fallback); only wording is fixed, not timestamps; a correction belongs to one stored copy of a file, and re-uploading or re-indexing the file loses it; an override is not searchable by meaning (the stored embedding keeps the misheard words; only the keyword search compensates).
 
 Files sent with a message are recorded on that message and shown on it, so the composer only lists files not yet sent.
 
@@ -270,6 +271,22 @@ docker compose run --rm db-schema history            # applied changesets
 
 After adding a migration to `../rag-db-schema`, apply it with `docker compose build db-schema && docker compose run --rm db-schema`. Then refresh the service layer's client: `npm run prisma:pull && npm run prisma:generate` in `../service-layer`.
 
+## Reranker
+
+Optional, for a better relevance gate than cosine similarity:
+
+```
+docker compose --profile rerank up -d reranker    # first start downloads the model (~1 GB)
+# in .env: RERANK_ENABLED=true, then
+docker compose up -d business-layer
+```
+
+It runs on the CPU, so the GPU stays with Ollama and Whisper. `/rag/v1/health` shows it under `reranker`; when it is down, answers fall back to the similarity and keyword cutoffs, so it does not make the stack unhealthy. Calibrate `RERANK_MIN_SCORE` with `scripts/ask.mjs`: ask questions the files answer and a few unrelated ones, and pick a score between the two groups (the retrieval output shows each hit's `rerankScore`).
+
+## Re-indexing
+
+Documents ingested before a pipeline change keep their old chunks. `POST /rag/v1/documents/:id/reindex` (or **Reindex** in the library) runs ingestion again: PDFs get page numbers and OCR of scanned pages, and every chunk is embedded with its file name. The document is out of search until it is ready again. Corrections made to its chunks are lost.
+
 ## Configuration
 
 See [`.env.example`](.env.example). The main knobs:
@@ -281,6 +298,14 @@ See [`.env.example`](.env.example). The main knobs:
 | `CHUNK_TOKENS`, `CHUNK_OVERLAP` | `400`, `60` | Chunk size and overlap |
 | `MEDIA_WINDOW_SECONDS` | `30` | Longest span of audio or video per chunk |
 | `RAG_TOP_K`, `RAG_MIN_SIMILARITY` | `6`, `0.45` | How many chunks are retrieved, and the relevance gate |
+| `RAG_KEYWORD_KEEP` | `3` | Without the reranker, the best this many full-text matches also pass the gate |
+| `RERANK_ENABLED`, `RERANK_MIN_SCORE`, `RERANK_CANDIDATES` | `false`, `0.2`, `20` | The cross-encoder gate; start the `rerank` profile too (see "Reranker") |
+| `TOKEN_SAFETY_MARGIN` | `0.12` | Share of the prompt budget held back for tokenizer differences |
+| `OCR_MAX_PAGES` | `100` | Scanned PDF pages read by the vision model, per document |
+| `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_STREAM_IDLE_SECONDS` | `120`, `60` | A stuck model call fails instead of blocking the queue or a chat |
+| `WHISPER_TIMEOUT_SECONDS`, `FFMPEG_TIMEOUT_SECONDS` | `1800`, `900` | Same for transcription and ffmpeg |
+| `BIND_ADDRESS` | `127.0.0.1` | Where the app's ports listen; `0.0.0.0` opens the frontend and business layer to the network (the data stores never are) |
+| `CORS_ORIGIN` | `http://localhost:8080,…` | Origins allowed to call the business layer; add yours (or `*`) for `flutter run` |
 | `VIDEO_SCENE_THRESHOLD`, `VIDEO_MAX_KEYFRAMES` | `0.3`, `40` | Scene detection |
 | `MAX_PROMPT_IMAGES` | `3` | Keyframes sent with one answer |
 | `WHISPER_PROMPT` | empty | Names and jargon Whisper should spell right, sent as `prompt` and `hotwords` |
@@ -297,7 +322,8 @@ See [`.env.example`](.env.example). The main knobs:
 - Token counts for chunking are approximate (a different tokenizer from the model's); the per-answer counts are exact.
 - Small local models sometimes answer without writing citation markers (seen most with the 4B model); the UI then lists the chunks it was given as its sources. With no context it may also make up an answer.
 - Prisma introspection cannot express everything in the schema (the vector dimension, CHECK constraints); `rag-db-schema` is the source of truth, and the service layer must never run `prisma migrate`.
-- Scanned PDFs (images without a text layer) are not OCR'd.
-- Library files and files the user does not point at still go through the similarity cutoff alone, so a loosely worded question can miss them. Deciding which sent file a follow-up means relies on the chat model; with the 4B model it was right on 12 of 12 test follow-ups (6 about a file, 6 unrelated).
+- Pictures (keyframes, images, scanned pages) are searched through the vision model's descriptions and transcriptions, not by an image embedding: a detail the description misses cannot be found by search, though the model sees the picture once its excerpt is retrieved.
+- OCR is the chat model reading the page, so it can misread or skip text on dense or low-quality scans; it is also slow (one model call per page).
+- Library files and files the user does not point at still go through the relevance gate, so a loosely worded question can miss them (the reranker narrows this gap). Deciding which sent file a follow-up means relies on the chat model; with the 4B model it was right on 12 of 12 test follow-ups (6 about a file, 6 unrelated).
 - A file still being processed when the message is sent has no chunks yet, so it cannot be used for that message.
 - The hallucination filter treats a sung chorus repeated inside one segment as a loop and drops it.
