@@ -1,11 +1,11 @@
 # Multimodal RAG chatbot
 
-A chatbot that answers from your own text, audio and video files when they are relevant, and from general knowledge when they are not. Everything runs locally:
+A chatbot that answers from your own text, PDF, audio, video and image files when they are relevant, and from general knowledge when they are not. Everything runs locally:
 - Flutter web
 - two NestJS services: a business layer and a service layer
 - PostgreSQL + pgvector (through Prisma)
 - Redis
-- Ollama and Whisper
+- Ollama and Whisper, plus an optional reranker (Hugging Face TEI)
 
 The two Nest services follow the file structure and naming of the reference repos (`reference-bl-api`, `reference-sl-service`).
 
@@ -27,7 +27,7 @@ ai-test/
 Browser ── Flutter web (:8080)
               │ HTTP + server-sent events, /rag/v1/...
               ▼
-        business-layer (:3000) ──────────────────────────────▶ Ollama (host), Whisper, ffmpeg
+        business-layer (:3000) ──────────────────────────────▶ Ollama (host), Whisper, ffmpeg, reranker (TEI)
           modules: document, chunk, conversation, chat, ingestion, health, ai
               │ gRPC (knowledge_service_api, conversation_service_api, healthcheck)
               ▼
@@ -44,8 +44,9 @@ Browser ── Flutter web (:8080)
 
 | Service | Layer | Owns | Port |
 |---|---|---|---|
-| **business-layer** | business | The only public API: routes, uploads, media and keyframes, SSE, aggregated health. The RAG chat loop. Ingestion (ffmpeg, Whisper, vision captions, embeddings), one queued job at a time (one GPU) | 3000 |
-| **service-layer** | service | Documents, chunks, vectors, hybrid search (schema `knowledge`); conversations and messages (schema `conversation`) | 50051 |
+| **business-layer** | business | The only public API: routes, uploads, media and keyframes, SSE, aggregated health. The RAG chat loop. Ingestion (ffmpeg, Whisper, vision captions and OCR, embeddings), one queued job at a time (one GPU) | 3000 |
+| **service-layer** | service | Documents, chunks, vectors, hybrid search, per-chat chunk overrides (schema `knowledge`); conversations and messages (schema `conversation`) | 50051 |
+| **reranker** (optional) | AI runtime | Cross-encoder relevance scores for the chat loop (see [Reranker](#reranker)) | 8001 |
 
 Rules the layout enforces:
 - **The database schema has its own repo.** [`rag-db-schema`](../rag-db-schema) defines and migrates every schema, table and index with Liquibase. The service layer never migrates; it introspects the database (`prisma db pull`) and generates its Prisma client.
@@ -59,17 +60,20 @@ Rules the layout enforces:
 |---|---|---|---|
 | `ingest` | BullMQ queue | BL document module → BL ingestion module | Durable job per upload. If the process dies mid-job, the job is handed out again when it comes back |
 | `document.progress` | event | BL ingestion module → BL document module | Relayed to the browser over SSE (`GET /rag/v1/documents/:id/events`) |
-| `conversation.deleted` | event | SL conversation domain → SL knowledge domain | The chat's attachments are deleted |
+| `conversation.deleted` | event | SL conversation domain → SL knowledge domain | The chat's attachments and its chunk overrides are deleted |
 | `document.deleted` | event | SL knowledge domain → BL document and ingestion modules | Files are removed from the volume; a running job is cancelled |
 
-Chat streaming: `POST /rag/v1/conversations/:id/messages` runs the chat module in-process and writes each step as one SSE event. When the browser disconnects, generation is aborted, keeping the partial answer.
+Chat streaming: `POST /rag/v1/conversations/:id/messages` runs the chat module in-process and writes each step as one SSE event. When the browser disconnects, generation is aborted and the partial answer is saved. The question itself is saved only once retrieval has succeeded, so a failure never leaves a question without an answer.
+
+Both layers reconnect to Redis after it restarts; without that, a Redis restart silently stopped event handling until the apps were restarted.
 
 ### Models
 
 | Role | Model | Why |
 |---|---|---|
 | Embeddings | `qwen3-embedding:0.6b`, 1024 dimensions | Small (639 MB), multilingual, instruction-aware |
-| Chat and vision | `qwen3.5:4b` (`qwen3.5:9b` optional, see below) | Reads images, so one model answers questions and captions video frames |
+| Chat and vision | `qwen3.5:4b` (`qwen3.5:9b` optional, see below) | Reads images, so one model answers questions, describes video frames and images, and reads scanned pages (OCR) |
+| Reranking (optional) | `cross-encoder/ms-marco-MiniLM-L-12-v2` on TEI, CPU | 0.4–1 s for 20 passages on the CPU; see [Reranker](#reranker) |
 | Speech | faster-whisper `large-v3-turbo` | Segment timestamps, which Ollama's audio models do not give |
 
 All model names are environment variables. The default `qwen3.5:4b` fits entirely in an 8 GB GPU (RTX 3060 Ti) next to the embedding model; peak VRAM during video ingestion is about 6.1 GB. `qwen3.5:9b` gives somewhat better answers but does not fit: about 88% of it runs on the GPU and the rest on the CPU, so answers take roughly 3× longer (measured: 4.5–11 s end to end, against 1.6–3.8 s with 4B), and much longer when other apps also use VRAM (see below). It was the default for a while and was moved back to 4B for that reason.
@@ -123,9 +127,9 @@ Open http://localhost:8080. On every start, the one-off `db-schema` container ru
 
 ## What the demo shows
 
-**Knowledge base.** Drop in `.txt`, `.md`, `.pdf`, audio or video. Each file shows its pipeline stage live (queued, extracting, transcribing, captioning, analyzing, embedding, ready). Opening a file shows its **chunk inspector**: every chunk's text, approximate token count, time range, keyframe, and the first values of its embedding vector.
+**Knowledge base.** Drop in `.txt`, `.md`, `.pdf` (scanned pages included), audio, video, or `.png`/`.jpg`/`.webp` images. Each file shows its pipeline stage live (queued, extracting, transcribing, reading pictures, analyzing, embedding, ready), and **Reindex** runs the pipeline again on a stored file. Opening a file shows its **chunk inspector**: every chunk's text, approximate token count, time range or PDF page, picture, and the first values of its embedding vector.
 
-**Chat.** Answers stream token by token. Citation markers like `[1]` and the chips under an answer open the source; audio and video open at the cited timestamp. The **retrieved context** panel shows, for the selected answer, the search query actually used, every candidate chunk with its cosine similarity, its vector and full-text rank and fused score, whether it went into the prompt (and why not), and the real prompt and completion token counts from Ollama next to our own estimate.
+**Chat.** Answers stream token by token. Citation markers like `[1]` and the chips under an answer open the source; audio and video open at the cited timestamp. Citations of PDFs show their page. The **retrieved context** panel shows, for the selected answer, the search query actually used, every candidate chunk with its cosine similarity, its vector and full-text rank, fused score and reranker score, whether it went into the prompt and why (a file you sent, the reranker, similarity, or an exact-word match) or why not, whether a correction from this chat was read into it, and the real prompt and completion token counts from Ollama next to our own estimate.
 
 Files attached inside a chat are searchable only in that chat.
 
@@ -133,30 +137,47 @@ Files attached inside a chat are searchable only in that chat.
 
 A model never sees characters; it sees **tokens**, sub-word pieces from a fixed vocabulary. Token counts decide what fits in a context window and what a call costs.
 
-- **Chunk sizing** uses an approximate BPE tokenizer ([`token-count.util.ts`](../business-layer/src/app/common/utils/token-count.util.ts)), because Ollama has no tokenize endpoint. Chunks target about 400 tokens with 60 tokens of overlap.
-- **Prompt budgeting** ([`prompt-builder.util.ts`](../business-layer/src/app/modules/chat/domain/utils/prompt-builder.util.ts)): the prompt must fit in `num_ctx` (8192) minus room for the answer (1024). The system prompt and question always go in, a share is held for recent history, then retrieved chunks are added best-first until the budget runs out; each video keyframe is charged a flat estimate. `num_ctx` is set explicitly because Ollama's default context silently truncates long prompts.
-- **Real counts**: after each answer, Ollama reports `prompt_eval_count` and `eval_count`. They are stored with the message and shown in the UI beside the estimate.
+- **Counting** uses a BPE tokenizer in the business layer ([`token-count.util.ts`](../business-layer/src/app/common/utils/token-count.util.ts), OpenAI's `o200k_base`), because Ollama has no tokenize endpoint. It is not the chat model's own tokenizer (Qwen's), so every count is an estimate, and the estimate can be low, especially for non-English text.
+- **Chunk sizing:** chunks target about 400 tokens with 60 tokens of overlap. A PDF is chunked page by page, so a chunk never spans two pages; media chunks leave about 70 tokens free for their Transcript, Delivery and Tone lines.
+- **Prompt budgeting** ([`prompt-builder.util.ts`](../business-layer/src/app/modules/chat/domain/utils/prompt-builder.util.ts)): the prompt must fit in `num_ctx` (8192) minus room for the answer (1024), **minus a 12% safety margin** (`TOKEN_SAFETY_MARGIN`) for the tokenizer difference. That margin matters because Ollama does not fail on a prompt that is too long: it silently drops the start of it. The system prompt and question always go in, a share is held for recent history, then retrieved chunks are added best-first until the budget runs out. Each picture (keyframe or image) is charged a flat estimate (`IMAGE_TOKENS`, 400), and only an excerpt that is used can take one; an excerpt that fits only without its picture goes in without it. `num_ctx` is set explicitly because Ollama's default context is smaller and would truncate long prompts.
+- **Input limit:** a message is at most 8000 characters (about 2k tokens). A longer paste would use up the budget, leaving no room for excerpts.
+- **Real counts:** after each answer, Ollama reports `prompt_eval_count` and `eval_count`. They are stored with the message and shown in the UI beside the estimate, and the business layer logs a warning when the real count passes the budget (the margin was eaten).
 
 ## Vectorization
 
 An embedding model maps text to a point in a 1024-dimensional space where similar meanings land close together, so "how much holiday do I get?" lands near "27 days of paid annual leave" even with no word in common.
 
-1. **Extract** text: PDF and Markdown parsing; Whisper transcripts for audio; for video, transcripts plus a vision model's description of each keyframe, including any on-screen text.
-2. **Chunk** it ([`chunker.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/chunker.util.ts)): split recursively on paragraphs, lines, sentences, then words, and pack the pieces into overlapping windows. Media transcripts keep their timestamps ([`segment-chunker.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/segment-chunker.util.ts)), and windows are capped at 30 seconds so a citation points at a short span.
-3. **Embed** every chunk with `qwen3-embedding` ([`ollama.service.ts`](../business-layer/src/app/modules/ai/domain/services/ollama.service.ts)). Queries get a task instruction prefix and documents do not; this asymmetry is how the model was trained and it improves retrieval.
-4. **Store** the vectors in the service layer ([table definitions](../rag-db-schema/migrations/domains/knowledge/001-knowledge-tables.sql), [Prisma schema](../service-layer/prisma/schema.prisma)): `knowledge.chunk.embedding vector(1024)` with an **HNSW** index for fast approximate nearest-neighbour search, beside a generated `tsvector` with a GIN index for keyword search. Prisma has no vector type, so the introspected schema marks these columns `Unsupported`; vector queries are parameterised raw SQL through the Prisma client. At startup the embedding model's dimension is checked against the column.
+1. **Extract** text ([`ingestion-pipeline.service.ts`](../business-layer/src/app/modules/ingestion/domain/services/ingestion-pipeline.service.ts)):
+   - Markdown and plain text as is.
+   - PDFs page by page ([`extract-text.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/extract-text.util.ts)). A page with no text layer (a scan) is rendered to an image and read by the vision model (OCR), up to `OCR_MAX_PAGES` per document.
+   - Audio: Whisper transcripts with timestamps.
+   - Video: transcripts plus a vision model's description of each keyframe, including any on-screen text.
+   - Images: the vision model's description, with every piece of visible text transcribed.
+2. **Chunk** it ([`chunker.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/chunker.util.ts)): split recursively on paragraphs, lines, sentences, then words, and pack the pieces into overlapping windows. PDF chunks keep their page; media transcripts keep their timestamps ([`segment-chunker.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/segment-chunker.util.ts)), and windows are capped at 30 seconds so a citation points at a short span.
+3. **Embed** every chunk with `qwen3-embedding` ([`ollama.service.ts`](../business-layer/src/app/modules/ai/domain/services/ollama.service.ts)).
+   - **Asymmetric:** queries get a task instruction prefix and documents do not; this is how the model was trained, and it improves retrieval.
+   - **With context:** a chunk is embedded as `File: <name>` followed by its text ([`embedding-input.util.ts`](../business-layer/src/app/common/utils/embedding-input.util.ts)). A chunk on its own often does not say what it belongs to ("Total due: 12,400" could be any statement), so a question that names the file would miss it. Only the embedding sees the prefix; the stored text, citations and corrections do not. Re-embedding after a correction uses the same input, so vectors stay comparable.
+4. **Store** the vectors in the service layer ([table definitions](../rag-db-schema/migrations/domains/knowledge/001-knowledge-tables.sql), [Prisma schema](../service-layer/prisma/schema.prisma)): `knowledge.chunk.embedding vector(1024)` with an **HNSW** index for fast approximate nearest-neighbour search, beside a generated `tsvector` with a GIN index for keyword search. The `tsvector` holds the text twice: stemmed English words, and every word as written (the `simple` configuration), so names, codes and non-English transcripts match too. Prisma has no vector type, so the introspected schema marks these columns `Unsupported`; vector queries are parameterised raw SQL through the Prisma client. At startup the embedding model's dimension is checked against the column.
+5. **Search** them ([`chunk.repository.ts`](../service-layer/src/app/modules/knowledge-domain/chunk/domain/repositories/chunk.repository.ts)). The HNSW scan uses pgvector's iterative scan, so it keeps going when the scope filter (library plus this chat's attachments) removes rows. That mode can return rows slightly out of order, so the nearest candidates are re-sorted by exact distance before their rank is used. The keyword half ORs the question's words in both configurations, leaving out English stopwords on the as-written side, since `ts_rank_cd` gives common words no lower weight.
 
-### All three modalities share one vector space
+Changing how chunks are made or embedded only affects files ingested afterwards; **Reindex** (`POST /rag/v1/documents/:id/reindex`) applies it to a stored file.
 
-Audio and video are turned into text before embedding, so a single index and a single search path serve every file type. For video ([`ingestion-pipeline.service.ts`](../business-layer/src/app/modules/ingestion/domain/services/ingestion-pipeline.service.ts), [`video-scenes.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/video-scenes.util.ts)):
+### All modalities share one vector space
+
+Audio, video, images and scanned pages are turned into text before embedding, so a single index and a single search path serve every file type. For video ([`ingestion-pipeline.service.ts`](../business-layer/src/app/modules/ingestion/domain/services/ingestion-pipeline.service.ts), [`video-scenes.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/video-scenes.util.ts)):
 
 1. Keyframes are taken at **scene changes**, not at a fixed rate, with at least one every 30 seconds and at most 40 per video. The cut threshold adapts to the video: a frame counts as a cut when it changes far more than the video's typical frame-to-frame change, which catches slide changes that a fixed film threshold misses.
 2. Whisper transcribes the audio track with timestamps.
 3. The vision model describes each keyframe and transcribes visible text, given the nearby narration as context.
 4. Each scene becomes a chunk: `Speech: … / Delivery: … / Tone: … / On screen: …`, stored with its start and end time and keyframe path.
-5. At answer time the **real keyframes** of the best video hits are sent to the vision model with the text.
 
-So a question about something only said, or only shown on a slide, can both be answered and cited to the right moment.
+An **image** becomes `On screen: <description and its text>`, with the image itself kept as the chunk's picture. A **scanned page** becomes the text the vision model read from it, stored with its page number.
+
+At answer time the **real pictures** go to the vision model with the text: the keyframes of video excerpts and the images of image items, but only for excerpts that made it into the prompt, best first, up to `MAX_PROMPT_IMAGES` (3). Each excerpt header says `[image k attached]`, so the model knows which picture belongs to which excerpt.
+
+So a question about something only said, only shown on a slide, or only written in a photo can be answered and cited to the right moment, page or image.
+
+**Limit:** pictures are searched through their descriptions, not through an image embedding. A detail the description misses cannot be found by search, although the model sees it once the excerpt is retrieved.
 
 ### How it was said
 
@@ -234,12 +255,13 @@ Files sent with a message are recorded on that message and shown on it, so the c
 ## Verification
 
 ```
-# Unit tests: chunking, timestamp windows, scene planning, prompt budgeting, RRF
+# Unit tests: chunking, timestamp windows, scene planning, prompt budgeting and pictures, RRF,
+# relevance (reranker, keyword rule), overrides, corrections, PDF pages and rendering, timeouts
 (cd ../business-layer && npm test)
 (cd ../service-layer && npm test)
 
 # End to end, against the running stack
-(cd ../service-layer && npm run smoke)          # every RPC, paging, scope isolation, conversation.deleted
+(cd ../service-layer && npm run smoke)          # every RPC, paging, scope isolation, overrides, compare-and-set, conversation.deleted
 (cd ../service-layer && npm run test:e2e)       # boots the service layer, gRPC health
 (cd ../business-layer && npm run test:e2e)      # HTTP contract: /rag/v1 routes, validation, error mapping
 (cd ../business-layer && node scripts/e2e.mjs <library-file> <attachment-file>)
