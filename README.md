@@ -350,6 +350,8 @@ Turn it off, or change the model, when:
 
 **Files the user points at** (sent with the message, or named in it) are never filtered by the reranker: such a file's chunks always go in, as without it.
 
+**Passages are scored as they were embedded**, with their `File: <name>` line in front ([`embedding-input.util.ts`](../business-layer/src/app/common/utils/embedding-input.util.ts)). A chunk that does not name its subject is otherwise dropped although search found it through the name: a slide reading only "Revenue target 7.2 million florins" scored 0.03 for "What is the Orchid Line revenue target?" on its own, and 0.99 with `File: uat-orchid-review.mp4`.
+
 ## Re-indexing
 
 Documents ingested before a pipeline change keep their old chunks. `POST /rag/v1/documents/:id/reindex` (or **Reindex** in the library) runs ingestion again: PDFs get page numbers and OCR of scanned pages, and every chunk is embedded with its file name. The document is out of search until it is ready again. Corrections made to its chunks are lost.
