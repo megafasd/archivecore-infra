@@ -1,15 +1,23 @@
 # Multimodal RAG chatbot
 
-A chatbot that answers from your own text, audio and video files when they are relevant, and from general knowledge when they are not. Everything runs locally as microservices: Flutter web, five NestJS services, PostgreSQL + pgvector (through Prisma), Redis, Ollama and Whisper.
+A chatbot that answers from your own text, audio and video files when they are relevant, and from general knowledge when they are not. Everything runs locally:
+- Flutter web
+- two NestJS services: a business layer and a service layer
+- PostgreSQL + pgvector (through Prisma)
+- Redis
+- Ollama and Whisper
+
+The two Nest services follow the file structure and naming of the reference repos (`reference-bl-api`, `reference-sl-service`).
 
 This repo (`infra`) holds the Docker Compose file and is the entry point. The apps are its siblings:
 
 ```
 ai-test/
-  infra/            docker-compose.yml, Postgres init, this README
+  infra/            docker-compose.yml, this README
   frontend/         Flutter web (nginx)
-  business-layer/   Nest monorepo: api-gateway, ingestion-worker, chat-service
-  service-layer/    Nest monorepo: knowledge-service, conversation-service (Prisma)
+  business-layer/   rag-bl-api: REST + SSE, the chat loop, media ingestion (one Nest app)
+  service-layer/    rag-sl-service: documents, chunks, search, conversations over gRPC (one Nest app, Prisma client)
+  rag-db-schema/    the database schema: Liquibase migrations, DBML diagrams (like the reference project's reference-db-schema)
   common-proto/     the gRPC contracts and their generated TypeScript; a git submodule of both layers
 ```
 
@@ -17,42 +25,44 @@ ai-test/
 
 ```
 Browser ── Flutter web (:8080)
-              │ HTTP + server-sent events
+              │ HTTP + server-sent events, /rag/v1/...
               ▼
-        api-gateway (:3000) ─────── gRPC stream ──────▶ chat-service (:50053) ──▶ Ollama (host)
-              │         │                                   │        │
-              │         └── BullMQ job ─▶ ingestion-worker ─┼────────┼──▶ Ollama, Whisper, ffmpeg
-              │ gRPC                         │ gRPC         │ gRPC   │ gRPC
-              ▼                              ▼              ▼        ▼
-     ┌─ knowledge-service (:50051) ◀─────────┘◀─────────────┘   conversation-service (:50052)
-     │   Prisma ─▶ rag_knowledge (pgvector)                      Prisma ─▶ rag_conversation
-     │
-     └──────────────── Redis: event bus (pub/sub) + ingest queue (BullMQ) ────────────────┘
+        business-layer (:3000) ──────────────────────────────▶ Ollama (host), Whisper, ffmpeg
+          modules: document, chunk, conversation, chat, ingestion, health, ai
+              │ gRPC (knowledge_service_api, conversation_service_api, healthcheck)
+              ▼
+        service-layer (:50051)
+          modules: knowledge-domain/{document,chunk}, conversation-domain/{conversation,message}, health
+              │ Prisma
+              ▼
+        Postgres "rag": schema knowledge (pgvector) + schema conversation
+              ▲
+        db-schema (one-off): Liquibase update from rag-db-schema, before service-layer starts
+
+        Redis: event bus (pub/sub) + ingest queue (BullMQ), used by both layers
 ```
 
 | Service | Layer | Owns | Port |
 |---|---|---|---|
-| **api-gateway** | business | The only public API: routes, uploads, media and keyframes, SSE, aggregated health | 3000 |
-| **ingestion-worker** | business | Turns files into chunks: ffmpeg, Whisper, vision captions, embeddings. Consumes the `ingest` queue, one job at a time (one GPU) | none |
-| **chat-service** | business | The RAG loop; streams answers over gRPC | 50053 |
-| **knowledge-service** | service | Documents, chunks, vectors, hybrid search; database `rag_knowledge` | 50051 |
-| **conversation-service** | service | Conversations and messages; database `rag_conversation` | 50052 |
+| **business-layer** | business | The only public API: routes, uploads, media and keyframes, SSE, aggregated health. The RAG chat loop. Ingestion (ffmpeg, Whisper, vision captions, embeddings), one queued job at a time (one GPU) | 3000 |
+| **service-layer** | service | Documents, chunks, vectors, hybrid search (schema `knowledge`); conversations and messages (schema `conversation`) | 50051 |
 
 Rules the layout enforces:
-- **Database per service.** Each data service owns its database and its Prisma schema; no other service reads it. The only cross-service link, `documents.conversation_id`, is a plain id kept consistent by events.
-- **The business layer never touches a database.** All data goes through gRPC: [`knowledge.proto`](../common-proto/proto/knowledge.proto), [`conversation.proto`](../common-proto/proto/conversation.proto). [`chat.proto`](../common-proto/proto/chat.proto) is internal to the business layer. All three live in [`common-proto`](../common-proto), a git submodule of both layers, which also holds the generated TypeScript, so neither layer runs protoc.
-- **The frontend only talks to api-gateway.**
+- **The database schema has its own repo.** [`rag-db-schema`](../rag-db-schema) defines and migrates every schema, table and index with Liquibase. The service layer never migrates; it introspects the database (`prisma db pull`) and generates its Prisma client.
+- **Schema per domain.** The knowledge and conversation domains each own a Postgres schema in one database. The only link between them, `knowledge.document.conversation_id`, is a plain id kept consistent by events.
+- **The business layer never touches a database.** All data goes through gRPC to the service layer. The contracts live in [`common-proto`](../common-proto) (`proto/<domain_x>/<entity>/<entity>_{entities,service}.proto`), a git submodule of both layers that also holds the generated TypeScript, so neither layer runs protoc. The business layer serves no gRPC.
+- **The frontend only talks to the business layer.**
 
 ### Events and jobs (Redis)
 
 | Name | Kind | From → to | Effect |
 |---|---|---|---|
-| `ingest` | BullMQ queue | api-gateway → ingestion-worker | Durable job per upload. If the worker dies mid-job, the job is handed out again when it comes back |
-| `document.progress` | event | ingestion-worker → api-gateway | Relayed to the browser over SSE (`GET /documents/:id/events`) |
-| `conversation.deleted` | event | conversation-service → knowledge-service | The chat's attachments are deleted |
-| `document.deleted` | event | knowledge-service → api-gateway, ingestion-worker | Files are removed from the shared volume; a running job is cancelled |
+| `ingest` | BullMQ queue | BL document module → BL ingestion module | Durable job per upload. If the process dies mid-job, the job is handed out again when it comes back |
+| `document.progress` | event | BL ingestion module → BL document module | Relayed to the browser over SSE (`GET /rag/v1/documents/:id/events`) |
+| `conversation.deleted` | event | SL conversation domain → SL knowledge domain | The chat's attachments are deleted |
+| `document.deleted` | event | SL knowledge domain → BL document and ingestion modules | Files are removed from the volume; a running job is cancelled |
 
-Chat streaming: api-gateway calls `ChatService.Answer`, a gRPC server stream, and relays each message as one SSE event. When the browser disconnects, the gateway cancels the call and chat-service aborts generation, keeping the partial answer.
+Chat streaming: `POST /rag/v1/conversations/:id/messages` runs the chat module in-process and writes each step as one SSE event. When the browser disconnects, generation is aborted, keeping the partial answer.
 
 ### Models
 
@@ -72,7 +82,7 @@ Prerequisites: Docker Desktop with NVIDIA GPU support, and [Ollama](https://olla
 ollama pull qwen3-embedding:0.6b
 ollama pull qwen3.5:4b
 
-# both layers take the gRPC contracts from the common-proto submodule
+# both layers take the gRPC contracts from the common-proto submodule (at src/app/common-proto)
 git -C ../business-layer -c protocol.file.allow=always submodule update --init
 git -C ../service-layer -c protocol.file.allow=always submodule update --init
 
@@ -82,12 +92,19 @@ docker compose up -d --build
 
 The submodule URL is a local path (`../common-proto`) until the repos have remotes, and git blocks local-file submodules unless `protocol.file.allow=always` is set for the command. A fresh clone works the same way: `git -c protocol.file.allow=always clone --recurse-submodules <path>/business-layer`.
 
-Open http://localhost:8080. On first start, Postgres creates the two databases ([`postgres/init`](postgres/init/01-databases.sql)) and each data service applies its Prisma migrations (`prisma migrate deploy`). The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
+Open http://localhost:8080. On every start, the one-off `db-schema` container runs Liquibase `update` from `../rag-db-schema`. On first start that creates the `knowledge` and `conversation` schemas, their tables and the `vector` extension in the `rag` database; later starts apply only new changesets. `service-layer` waits for it to finish successfully. The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
 
-- `GET http://localhost:3000/health` reports every service: both data services, chat-service with Ollama, the number of connected ingestion workers and queued jobs, and Whisper.
-- Redis is published on host port **6380** (6379 is often taken by other projects).
-- No GPU for Whisper: set `WHISPER_IMAGE_TAG=latest-cpu` in `.env`.
-- Serving to other machines: set `PUBLIC_API_BASE` to the gateway URL the browser should use, and `CORS_ORIGIN` to the frontend's origin.
+**Upgrading from the old layout:** the five services used two databases (`rag_knowledge`, `rag_conversation`), and an interim version created the tables with Prisma migrations, which Liquibase would collide with. Start fresh with `docker compose down -v`, which deletes all volumes, including uploads and the Whisper cache.
+
+- **Health:** `GET http://localhost:3000/rag/v1/health` reports every dependency:
+  - the service layer (both domains)
+  - Ollama
+  - the connected ingestion workers and queued jobs
+  - Whisper
+- **API docs:** Swagger UI is at http://localhost:3000/rag/api.
+- **Redis** is published on host port **6380** (6379 is often taken by other projects).
+- **No GPU for Whisper:** set `WHISPER_IMAGE_TAG=latest-cpu` in `.env`.
+- **Serving to other machines:** set `PUBLIC_API_BASE` to the business-layer URL the browser should use (including `/rag/v1`), and `CORS_ORIGIN` to the frontend's origin.
 
 ## What the demo shows
 
@@ -101,8 +118,8 @@ Files attached inside a chat are searchable only in that chat.
 
 A model never sees characters; it sees **tokens**, sub-word pieces from a fixed vocabulary. Token counts decide what fits in a context window and what a call costs.
 
-- **Chunk sizing** uses an approximate BPE tokenizer ([`tokens.ts`](../business-layer/libs/common/src/tokens.ts)), because Ollama has no tokenize endpoint. Chunks target about 400 tokens with 60 tokens of overlap.
-- **Prompt budgeting** ([`prompt-builder.ts`](../business-layer/libs/chat/src/prompt-builder.ts)): the prompt must fit in `num_ctx` (8192) minus room for the answer (1024). The system prompt and question always go in, a share is held for recent history, then retrieved chunks are added best-first until the budget runs out; each video keyframe is charged a flat estimate. `num_ctx` is set explicitly because Ollama's default context silently truncates long prompts.
+- **Chunk sizing** uses an approximate BPE tokenizer ([`token-count.util.ts`](../business-layer/src/app/common/utils/token-count.util.ts)), because Ollama has no tokenize endpoint. Chunks target about 400 tokens with 60 tokens of overlap.
+- **Prompt budgeting** ([`prompt-builder.util.ts`](../business-layer/src/app/modules/chat/domain/utils/prompt-builder.util.ts)): the prompt must fit in `num_ctx` (8192) minus room for the answer (1024). The system prompt and question always go in, a share is held for recent history, then retrieved chunks are added best-first until the budget runs out; each video keyframe is charged a flat estimate. `num_ctx` is set explicitly because Ollama's default context silently truncates long prompts.
 - **Real counts**: after each answer, Ollama reports `prompt_eval_count` and `eval_count`. They are stored with the message and shown in the UI beside the estimate.
 
 ## Vectorization
@@ -110,13 +127,13 @@ A model never sees characters; it sees **tokens**, sub-word pieces from a fixed 
 An embedding model maps text to a point in a 1024-dimensional space where similar meanings land close together, so "how much holiday do I get?" lands near "27 days of paid annual leave" even with no word in common.
 
 1. **Extract** text: PDF and Markdown parsing; Whisper transcripts for audio; for video, transcripts plus a vision model's description of each keyframe, including any on-screen text.
-2. **Chunk** it ([`chunker.ts`](../business-layer/libs/ingestion/src/chunker.ts)): split recursively on paragraphs, lines, sentences, then words, and pack the pieces into overlapping windows. Media transcripts keep their timestamps ([`segment-chunker.ts`](../business-layer/libs/ingestion/src/segment-chunker.ts)), and windows are capped at 30 seconds so a citation points at a short span.
-3. **Embed** every chunk with `qwen3-embedding` ([`ollama.service.ts`](../business-layer/libs/ai/src/ollama.service.ts)). Queries get a task instruction prefix and documents do not; this asymmetry is how the model was trained and it improves retrieval.
-4. **Store** the vectors in knowledge-service ([Prisma schema](../service-layer/apps/knowledge-service/prisma/schema.prisma), [migration](../service-layer/apps/knowledge-service/prisma/migrations/20261128100729_init/migration.sql)): `chunks.embedding vector(1024)` with an **HNSW** index for fast approximate nearest-neighbour search, beside a generated `tsvector` with a GIN index for keyword search. Prisma has no vector type, so the schema marks these columns `Unsupported` and the migration SQL creates them; vector queries are parameterised raw SQL through the Prisma client. At startup the embedding model's dimension is checked against the column.
+2. **Chunk** it ([`chunker.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/chunker.util.ts)): split recursively on paragraphs, lines, sentences, then words, and pack the pieces into overlapping windows. Media transcripts keep their timestamps ([`segment-chunker.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/segment-chunker.util.ts)), and windows are capped at 30 seconds so a citation points at a short span.
+3. **Embed** every chunk with `qwen3-embedding` ([`ollama.service.ts`](../business-layer/src/app/modules/ai/domain/services/ollama.service.ts)). Queries get a task instruction prefix and documents do not; this asymmetry is how the model was trained and it improves retrieval.
+4. **Store** the vectors in the service layer ([table definitions](../rag-db-schema/migrations/domains/knowledge/001-knowledge-tables.sql), [Prisma schema](../service-layer/prisma/schema.prisma)): `knowledge.chunk.embedding vector(1024)` with an **HNSW** index for fast approximate nearest-neighbour search, beside a generated `tsvector` with a GIN index for keyword search. Prisma has no vector type, so the introspected schema marks these columns `Unsupported`; vector queries are parameterised raw SQL through the Prisma client. At startup the embedding model's dimension is checked against the column.
 
 ### All three modalities share one vector space
 
-Audio and video are turned into text before embedding, so a single index and a single search path serve every file type. For video ([`ingestion.pipeline.ts`](../business-layer/apps/ingestion-worker/src/ingestion.pipeline.ts), [`video-scenes.ts`](../business-layer/libs/ingestion/src/video-scenes.ts)):
+Audio and video are turned into text before embedding, so a single index and a single search path serve every file type. For video ([`ingestion-pipeline.service.ts`](../business-layer/src/app/modules/ingestion/domain/services/ingestion-pipeline.service.ts), [`video-scenes.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/video-scenes.util.ts)):
 
 1. Keyframes are taken at **scene changes**, not at a fixed rate, with at least one every 30 seconds and at most 40 per video. The cut threshold adapts to the video: a frame counts as a cut when it changes far more than the video's typical frame-to-frame change, which catches slide changes that a fixed film threshold misses.
 2. Whisper transcribes the audio track with timestamps.
@@ -143,7 +160,7 @@ Tone: …
 On screen: <caption>
 ```
 
-- **Delivery** ([`delivery.ts`](../business-layer/libs/ingestion/src/delivery.ts)) is measured from Whisper's word timestamps (speaking rate, pauses) and ffmpeg's per-second loudness, each compared with the recording's own median. Wording is descriptive only: "speaking fast", "quieter than usual", never "nervous".
+- **Delivery** ([`delivery.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/delivery.util.ts)) is measured from Whisper's word timestamps (speaking rate, pauses) and ffmpeg's per-second loudness, each compared with the recording's own median. Wording is descriptive only: "speaking fast", "quieter than usual", never "nervous".
 - **Tone** is the chat model's reading of the transcript text (sentiment and one emotion, via structured output). The audio itself is not analysed for emotion.
 - Unremarkable chunks get neither line, so ordinary speech does not pollute the index. Files ingested before this feature keep their old chunks until re-uploaded.
 
@@ -160,7 +177,7 @@ What the guards cannot handle:
 - **Sung lyrics** count as words, so a song passes the speech guards.
 - **Invented text that does not repeat.** See below: a single plausible phrase Whisper makes up over noise ("Thanks for watching!") is not caught.
 
-**Hallucination filter.** Over long noise or music, Whisper can invent text: a phrase looped inside a segment, the last real sentence repeated segment after segment, or segments timed after the audio ends (with `WHISPER_PROMPT` set, the loops tend to be the prompt terms). Such text would be indexed and searched like speech, so [`hallucination.ts`](../business-layer/libs/ingestion/src/hallucination.ts) drops it before chunking, together with the segment's own words:
+**Hallucination filter.** Over long noise or music, Whisper can invent text: a phrase looped inside a segment, the last real sentence repeated segment after segment, or segments timed after the audio ends (with `WHISPER_PROMPT` set, the loops tend to be the prompt terms). Such text would be indexed and searched like speech, so [`hallucination.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/hallucination.util.ts) drops it before chunking, together with the segment's own words:
 
 | Rule | Catches |
 |---|---|
@@ -168,29 +185,29 @@ What the guards cannot handle:
 | Same text as the previous segment, at least 3 words | A sentence repeated as segment after segment (the first stays) |
 | Starts after the audio's duration | Segments timed past the end |
 
-The server's own scores are not used: `no_speech_prob` was 0 even on pure noise, and its `compression_ratio` covers a whole 30 s window, so real speech sharing a window with a loop would be lost. Whisper's voice-activity filter (`vad_filter`) stopped one hallucination but caused another on a clean recording, so it stays off. Not caught: a single invented phrase that does not repeat, and genuine word-for-word back-to-back repeats of 3+ words or a song chorus (the repeat is dropped). Dropped segments are logged by ingestion-worker; `WHISPER_FILTER_HALLUCINATIONS=false` turns the filter off.
+The server's own scores are not used: `no_speech_prob` was 0 even on pure noise, and its `compression_ratio` covers a whole 30 s window, so real speech sharing a window with a loop would be lost. Whisper's voice-activity filter (`vad_filter`) stopped one hallucination but caused another on a clean recording, so it stays off. Not caught: a single invented phrase that does not repeat, and genuine word-for-word back-to-back repeats of 3+ words or a song chorus (the repeat is dropped). Dropped segments are logged by the ingestion module; `WHISPER_FILTER_HALLUCINATIONS=false` turns the filter off.
 - `WHISPER_PROMPT` lists names and jargon so Whisper spells them right, because a misheard name makes its chunk unfindable.
 
 ## Retrieval-augmented generation
 
-For each message, in chat-service ([`chat.service.ts`](../business-layer/apps/chat-service/src/chat.service.ts)):
+For each message, in the business layer chat module ([`chat.service.ts`](../business-layer/src/app/modules/chat/domain/services/chat.service.ts)):
 
 1. **Condense.** A follow-up like "and who runs it?" is rewritten into a standalone query using the conversation.
 2. **Embed** the query.
-3. **Hybrid search** in knowledge-service ([`chunks.repository.ts`](../service-layer/apps/knowledge-service/src/chunks.repository.ts)): nearest chunks by cosine distance through the HNSW index, plus a full-text search, fused with **Reciprocal Rank Fusion** ([`rrf.ts`](../service-layer/libs/search/src/rrf.ts)), `score = Σ 1/(60 + rank)`. Vector search finds paraphrases; full-text search finds exact names, codes and numbers that embeddings blur. Scope: the shared library plus only this conversation's attachments.
+3. **Hybrid search** in the service layer ([`chunk.repository.ts`](../service-layer/src/app/modules/knowledge-domain/chunk/domain/repositories/chunk.repository.ts)): nearest chunks by cosine distance through the HNSW index, plus a full-text search, fused with **Reciprocal Rank Fusion** ([`rrf.util.ts`](../service-layer/src/app/modules/knowledge-domain/chunk/domain/utils/rrf.util.ts)), `score = Σ 1/(60 + rank)`. Vector search finds paraphrases; full-text search finds exact names, codes and numbers that embeddings blur. Scope: the shared library plus only this conversation's attachments.
 4. **Relevance gate.** Chunks below a cosine similarity of 0.45 are dropped. If nothing is left, the model answers from general knowledge and is told not to cite anything. This is how "use the uploads only when necessary" is enforced.
-   **Except for files the user points at** ([`focus.ts`](../business-layer/libs/chat/src/focus.ts)): files sent with the message, or a recently sent file the follow-up refers to ("summarize this file", "who sings it?"). Their best 3 chunks, from a search limited to those files, skip the cutoff and come first, and the prompt names the file the question is about. Which file a follow-up refers to is decided by the condense step, which returns `{query, file}` as structured output over the chat's recently sent file names. Similarity alone cannot make this call: "summarize this file" scored 0.29 against the file, an unrelated "write a haiku" 0.36.
+   **Except for files the user points at** ([`focus.util.ts`](../business-layer/src/app/modules/chat/domain/utils/focus.util.ts)): files sent with the message, or a recently sent file the follow-up refers to ("summarize this file", "who sings it?"). Their best 3 chunks, from a search limited to those files, skip the cutoff and come first, and the prompt names the file the question is about. Which file a follow-up refers to is decided by the condense step, which returns `{query, file}` as structured output over the chat's recently sent file names. Similarity alone cannot make this call: "summarize this file" scored 0.29 against the file, an unrelated "write a haiku" 0.36.
 5. **Assemble** the prompt within the token budget, with numbered excerpts.
-6. **Stream** the answer to api-gateway over gRPC (and on to the browser over SSE), then store it in conversation-service with its citations and real token counts. Citation numbers that point at no excerpt are removed before saving.
+6. **Stream** the answer to the browser over SSE, then store it in the service layer with its citations and real token counts. Citation numbers that point at no excerpt are removed before saving.
 
 ### When the transcript is wrong
 
 Automatic transcripts get things wrong, especially songs. These keep a misheard line from overruling the user:
 
 - **The system prompt** says transcripts can be misheard, that the user's corrections and statements about a file win over an excerpt, and that details must never carry over from one file to another.
-- **Low-confidence lines.** A media chunk whose average Whisper confidence (`exp(avg_logprob)`) is below `WHISPER_LOW_CONFIDENCE` (0.7) gets `Transcript: low confidence, may contain mishearings` ([`confidence.ts`](../business-layer/libs/ingestion/src/confidence.ts)). It is a weak hint: this server scores whole 30 s windows, and Whisper can be confidently wrong. In the test song, the misheard "top of my lip" sat in a window scoring 0.78, while a garbled verse (0.67) was flagged. Clean speech scored 0.75 and up.
+- **Low-confidence lines.** A media chunk whose average Whisper confidence (`exp(avg_logprob)`) is below `WHISPER_LOW_CONFIDENCE` (0.7) gets `Transcript: low confidence, may contain mishearings` ([`confidence.util.ts`](../business-layer/src/app/modules/ingestion/domain/utils/confidence.util.ts)). It is a weak hint: this server scores whole 30 s windows, and Whisper can be confidently wrong. In the test song, the misheard "top of my lip" sat in a window scoring 0.78, while a garbled verse (0.67) was flagged. Clean speech scored 0.75 and up.
 - **A note per file**, set in the chunk inspector ("Artist: Ivo Brandt"). It is shown to the model under the file's first excerpt as `Note from the user about this file: …`, and the prompt treats it as authoritative. It is not itself searchable.
-- **Correcting in the chat** ([`correction.ts`](../business-layer/libs/chat/src/correction.ts)). The condense step also returns `wrong`/`right` when the message corrects a file ("the actual line is 'top of my lip'") and `fact` when it states one ("it's by Ivo Brandt"). The answer to that message is told the correction directly. chat-service then looks for the misheard words in the chunks the previous answer cited and in up to 3 related files: it compares stretches of the text to the corrected wording by characters, and keeps the best fit across chunks (a repeated chorus line counts every time). The proposed edits arrive as a `correction` event and appear as a card under the answer, with the old words struck through. **Nothing changes until the user clicks Save** (`POST /chunks/:id/replace`; 409 if the text changed meanwhile); a fact is offered as "Save as note". Two guards drop what the model invents: the corrected wording must appear in the user's message, and so must a fact's value.
+- **Correcting in the chat** ([`correction.util.ts`](../business-layer/src/app/modules/chat/domain/utils/correction.util.ts)). The condense step also returns `wrong`/`right` when the message corrects a file ("the actual line is 'top of my lip'") and `fact` when it states one ("it's by Ivo Brandt"). The answer to that message is told the correction directly. The chat module then looks for the misheard words in the chunks the previous answer cited and in up to 3 related files: it compares stretches of the text to the corrected wording by characters, and keeps the best fit across chunks (a repeated chorus line counts every time). The proposed edits arrive as a `correction` event and appear as a card under the answer, with the old words struck through. **Nothing changes until the user clicks Save** (`POST /chunks/:id/replace`; 409 if the text changed meanwhile); a fact is offered as "Save as note". Two guards drop what the model invents: the corrected wording must appear in the user's message, and so must a fact's value.
   Measured on the test song (6 corrections in different phrasings, 6 ordinary follow-ups, full pipeline, two runs): 6/6 and 4/6 corrections detected, no false alarms, and every proposed edit was the right line. Putting the correction fields first in the structured-output schema took detection from 2/6 to 6/6 in isolation; adding example phrasings to the prompt made it worse. Misses are subtle phrasings ("the lyric says …"), so there is a fallback:
 - **Correcting a chunk by hand**: "Correct this text" and "Edit note" in the source viewer (opened from a citation), or the edit button in the chunk inspector. The new text is re-embedded and stored (`PATCH /chunks/:id`); full-text search follows automatically, and the model sees the excerpt marked "(transcript corrected by the user)".
 
@@ -206,28 +223,38 @@ Files sent with a message are recorded on that message and shown on it, so the c
 (cd ../service-layer && npm test)
 
 # End to end, against the running stack
-(cd ../service-layer && npm run smoke)          # both data services, scope isolation, conversation.deleted
+(cd ../service-layer && npm run smoke)          # every RPC, paging, scope isolation, conversation.deleted
+(cd ../service-layer && npm run test:e2e)       # boots the service layer, gRPC health
+(cd ../business-layer && npm run test:e2e)      # HTTP contract: /rag/v1 routes, validation, error mapping
 (cd ../business-layer && node scripts/e2e.mjs <library-file> <attachment-file>)
 (cd ../business-layer && node scripts/ask.mjs "question" ...)
 ```
 
 `e2e.mjs` checks that a library file is used and cited, that an unrelated question uses no context and cites nothing, that a chat attachment is found in its chat and never from another one, that deleting the chat removes the attachment (through the event), and that messages persist with real token counts.
 
-Resilience: `docker compose restart ingestion-worker` during a video ingest; the job is handed out again and the document still reaches `ready`.
+Resilience: `docker compose restart business-layer` during a video ingest; the job is handed out again and the document still reaches `ready`.
 
-Calling a data service directly:
+Calling the service layer directly:
 
 ```
 docker run --rm -v "$PWD/../common-proto/proto:/proto" fullstorydev/grpcurl \
-  -plaintext -import-path /proto -proto knowledge.proto host.docker.internal:50051 rag.knowledge.v1.HealthService/Check
+  -plaintext -import-path /proto -proto health/grpc-health-check.proto \
+  host.docker.internal:50051 healthcheck.HealthCheckService/Check
+docker run --rm -v "$PWD/../common-proto/proto:/proto" fullstorydev/grpcurl \
+  -plaintext -import-path /proto -proto domain_knowledge/knowledge_service.proto -d '{"limit": 5}' \
+  host.docker.internal:50051 knowledge_service_api.DocumentService/ListDocuments
 ```
 
-Databases:
+Database:
 
 ```
-docker exec -it ai-test-postgres-1 psql -U rag -d rag_knowledge -c '\d chunks'
-docker exec -it ai-test-postgres-1 psql -U rag -d rag_conversation -c '\dt'
+docker exec -it ai-test-postgres-1 psql -U rag -d rag -c '\d knowledge.chunk'
+docker exec -it ai-test-postgres-1 psql -U rag -d rag -c '\dt conversation.*'
+docker compose run --rm db-schema status --verbose   # pending changesets
+docker compose run --rm db-schema history            # applied changesets
 ```
+
+After adding a migration to `../rag-db-schema`, apply it with `docker compose build db-schema && docker compose run --rm db-schema`. Then refresh the service layer's client: `npm run prisma:pull && npm run prisma:generate` in `../service-layer`.
 
 ## Configuration
 
@@ -235,7 +262,7 @@ See [`.env.example`](.env.example). The main knobs:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CHAT_MODEL`, `EMBED_MODEL`, `EMBED_DIM` | `qwen3.5:4b`, `qwen3-embedding:0.6b`, `1024` | Changing the embedding dimension needs a new knowledge-service migration |
+| `CHAT_MODEL`, `EMBED_MODEL`, `EMBED_DIM` | `qwen3.5:4b`, `qwen3-embedding:0.6b`, `1024` | Changing the embedding dimension needs a new migration in `rag-db-schema` |
 | `OLLAMA_NUM_CTX` | `8192` | Context window used for every chat call |
 | `CHUNK_TOKENS`, `CHUNK_OVERLAP` | `400`, `60` | Chunk size and overlap |
 | `MEDIA_WINDOW_SECONDS` | `30` | Longest span of audio or video per chunk |
@@ -252,10 +279,10 @@ See [`.env.example`](.env.example). The main knobs:
 ## Limits
 
 - Single user, no authentication.
-- Uploads and keyframes live on a volume shared by api-gateway, ingestion-worker and chat-service; object storage would remove that coupling.
+- Uploads and keyframes live on a volume of the business layer, so it runs as one instance; object storage would let it scale out.
 - Token counts for chunking are approximate (a different tokenizer from the model's); the per-answer counts are exact.
 - A 4B model sometimes answers without writing citation markers; the UI then lists the chunks it was given as its sources. With no context it may also make up an answer.
-- `prisma migrate dev` reports drift for the HNSW index and the generated `tsvector` column, which Prisma's schema cannot express; `migrate deploy` (used by the containers) is unaffected.
+- Prisma introspection cannot express everything in the schema (the vector dimension, CHECK constraints); `rag-db-schema` is the source of truth, and the service layer must never run `prisma migrate`.
 - Scanned PDFs (images without a text layer) are not OCR'd.
 - Library files and files the user does not point at still go through the similarity cutoff alone, so a loosely worded question can miss them. Deciding which sent file a follow-up means relies on the 4B model; it was right on 12 of 12 test follow-ups (6 about a file, 6 unrelated).
 - A file still being processed when the message is sent has no chunks yet, so it cannot be used for that message.

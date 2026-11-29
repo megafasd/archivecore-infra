@@ -1,10 +1,10 @@
 name: ai-test
 
-# Settings shared by the business services (api-gateway, ingestion-worker, chat-service).
+# Settings of the business layer.
 x-business-env: &business-env
-  KNOWLEDGE_SERVICE_URL: knowledge-service:50051
-  CONVERSATION_SERVICE_URL: conversation-service:50052
-  CHAT_SERVICE_URL: chat-service:50053
+  # Both domains are served by the one service-layer app.
+  KNOWLEDGE_SERVICE_URL: service-layer:50051
+  CONVERSATION_SERVICE_URL: service-layer:50051
   REDIS_HOST: redis
   REDIS_PORT: 6379
   STORAGE_DIR: /data
@@ -46,8 +46,6 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Creates one database per data service on first start.
-      - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -86,91 +84,61 @@ services:
               count: all
               capabilities: [gpu]
 
-  # ---------- service layer (data, gRPC, Prisma) ----------
+  # ---------- database schema (rag-db-schema: Liquibase, runs once and exits) ----------
 
-  knowledge-service:
+  db-schema:
+    build:
+      context: ../rag-db-schema
+      dockerfile: Dockerfile.liquibase
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-rag}?sslmode=disable
+      LIQUIBASE_COMMAND_USERNAME: ${POSTGRES_USER:-rag}
+      LIQUIBASE_COMMAND_PASSWORD: ${POSTGRES_PASSWORD:-rag}
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  # ---------- service layer (rag-sl-service: data, gRPC, Prisma client only) ----------
+
+  service-layer:
     build:
       context: ../service-layer
-      args: { APP: knowledge-service }
     environment:
-      KNOWLEDGE_GRPC_PORT: 50051
-      KNOWLEDGE_DATABASE_URL: postgresql://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/rag_knowledge
+      GRPC_URL: 0.0.0.0:50051
+      # One database; rag-db-schema creates the "knowledge" and "conversation" schemas.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/${POSTGRES_DB:-rag}
       EMBED_DIM: ${EMBED_DIM:-1024}
       REDIS_HOST: redis
       REDIS_PORT: 6379
     ports:
       - "50051:50051"
     depends_on:
-      postgres: { condition: service_healthy }
+      # Starts only after the schema is applied successfully.
+      db-schema: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
     restart: unless-stopped
 
-  conversation-service:
-    build:
-      context: ../service-layer
-      args: { APP: conversation-service }
-    environment:
-      CONVERSATION_GRPC_PORT: 50052
-      CONVERSATION_DATABASE_URL: postgresql://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:-rag}@postgres:5432/rag_conversation
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-    ports:
-      - "50052:50052"
-    depends_on:
-      postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
-    restart: unless-stopped
+  # ---------- business layer (rag-bl-api: HTTP, chat, ingestion; no database driver) ----------
 
-  # ---------- business layer (orchestration, no database driver) ----------
-
-  api-gateway:
+  business-layer:
     build:
       context: ../business-layer
-      args: { APP: api-gateway }
     environment:
       <<: *business-env
       PORT: 3000
+      API_PREFIX: ${API_PREFIX:-rag}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
     ports:
       - "3000:3000"
     volumes:
-      - storage:/data
-    depends_on:
-      - knowledge-service
-      - conversation-service
-      - chat-service
-      - redis
-    restart: unless-stopped
-
-  ingestion-worker:
-    build:
-      context: ../business-layer
-      args: { APP: ingestion-worker }
-    environment: *business-env
-    volumes:
+      # Uploads, keyframes and ingestion scratch space.
       - storage:/data
     extra_hosts: *ollama-host
     depends_on:
-      - knowledge-service
+      - service-layer
       - whisper
       - redis
-    restart: unless-stopped
-
-  chat-service:
-    build:
-      context: ../business-layer
-      args: { APP: chat-service }
-    environment:
-      <<: *business-env
-      CHAT_GRPC_PORT: 50053
-    volumes:
-      # Reads video keyframes to send them to the vision model.
-      - storage:/data
-    extra_hosts: *ollama-host
-    depends_on:
-      - knowledge-service
-      - conversation-service
     restart: unless-stopped
 
   # ---------- frontend ----------
@@ -179,12 +147,12 @@ services:
     build:
       context: ../frontend
       args:
-        # The URL the *browser* uses to reach the api-gateway.
-        API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000}
+        # The URL the *browser* uses to reach the business layer, including /{API_PREFIX}/v1.
+        API_BASE: ${PUBLIC_API_BASE:-http://localhost:3000/rag/v1}
     ports:
       - "8080:80"
     depends_on:
-      - api-gateway
+      - business-layer
     restart: unless-stopped
 
 volumes:
