@@ -92,27 +92,78 @@ Two things matter on an 8 GB GPU:
 - **Unload what you are not using.** Ollama keeps a model loaded for `OLLAMA_KEEP_ALIVE` (2 minutes) after its last use; two chat models at once do not fit. The script unloads the old one; by hand: `curl http://localhost:11434/api/generate -d '{"model":"qwen3.5:9b","keep_alive":0}'`.
 - **Other apps use VRAM too** (editors, browsers, music apps). With `qwen3.5:9b` the GPU is nearly full, and when Windows starts paging graphics memory a question can take minutes instead of seconds (measured: 146 s for a question that took 4.5–11 s earlier the same day). Close GPU-heavy apps or switch to 4B.
 
-## Run it
+## Install and run
 
-Prerequisites: Docker Desktop with NVIDIA GPU support, and [Ollama](https://ollama.com) 0.40 or newer on the host.
+Everything except Ollama runs in Docker and is built from source by `docker compose`, so the computer needs no Node, Flutter or Postgres of its own.
+
+### 1. Requirements
+
+| | NVIDIA GPU (Windows or Linux) | No NVIDIA GPU (Windows or Linux) | Mac (Apple Silicon) |
+|---|---|---|---|
+| Git | yes | yes | yes |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/), Compose 2.24.4 or newer | with WSL2 on Windows, and a recent NVIDIA driver | with WSL2 on Windows | yes |
+| [Ollama](https://ollama.com) 0.40 or newer, on the host (not in Docker) | uses the GPU | runs on the CPU (some AMD GPUs work) | uses the Apple GPU (Metal) |
+| Whisper (speech to text) | GPU image | CPU image, see step 4 | CPU image, see step 4 |
+| Reranker | yes | yes | turn off, see step 4 |
+
+Plan for about 16 GB of RAM and 20 GB of free disk: the Docker images, about 4 GB of Ollama models, and 1.6 GB of Whisper model.
+
+### 2. Get the code
+
+The six repos sit side by side in one folder, under exactly these folder names, because `docker-compose.yml` builds from `../business-layer`, `../service-layer` and so on:
+
+```
+mkdir ai-test && cd ai-test
+git clone --recurse-submodules https://github.com/<owner>/business-layer
+git clone --recurse-submodules https://github.com/<owner>/service-layer
+git clone https://github.com/<owner>/frontend
+git clone https://github.com/<owner>/infra
+git clone https://github.com/<owner>/rag-db-schema
+git clone https://github.com/<owner>/common-proto
+```
+
+- **`common-proto` is a submodule of both layers.** It holds the gRPC contracts, at `src/app/common-proto`. Its URL is relative (`../common-proto`), so on GitHub it must be a repo named `common-proto` under the same owner as the layers.
+- **If a repo has a different name on GitHub,** clone it into the expected folder: `git clone <url> business-layer`.
+- **If a layer was cloned without `--recurse-submodules`,** fetch the submodule afterwards: `git -C business-layer submodule update --init`.
+- **When cloning from a local folder instead of GitHub,** git blocks file-path submodules unless `protocol.file.allow=always` is set: `git -c protocol.file.allow=always clone --recurse-submodules <path>/business-layer`.
+
+### 3. Pull the models
 
 ```
 ollama pull qwen3-embedding:0.6b
 ollama pull qwen3.5:4b        # optional: ollama pull qwen3.5:9b, see Models
+```
 
-# both layers take the gRPC contracts from the common-proto submodule (at src/app/common-proto)
-git -C ../business-layer -c protocol.file.allow=always submodule update --init
-git -C ../service-layer -c protocol.file.allow=always submodule update --init
+### 4. Configure
 
+```
+cd infra
 cp .env.example .env     # turns the reranker on (COMPOSE_PROFILES=rerank, RERANK_ENABLED=true); see Reranker
+```
+
+Then edit `.env` for the machine:
+- **NVIDIA GPU:** nothing to change.
+- **No NVIDIA GPU, or a Mac:** uncomment the two lines below. `docker-compose.yml` reserves an NVIDIA GPU for Whisper, and Docker will not start Whisper (or the business layer, which depends on it) without one. `docker-compose.cpu.yml` runs Whisper on its CPU image without that reservation, and every `docker compose` command picks it up.
+  ```
+  COMPOSE_PATH_SEPARATOR=:
+  COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml
+  ```
+  Setting `WHISPER_IMAGE_TAG=latest-cpu` on its own does not help here: the GPU reservation stays. That tag only frees VRAM on a machine that has an NVIDIA GPU.
+- **Mac:** also turn the reranker off with `COMPOSE_PROFILES=` and `RERANK_ENABLED=false`. Its image (TEI `cpu-1.10`) is built for x86 only, so on Apple Silicon it runs emulated, slowly or not at all. Without it, relevance falls back to the similarity and keyword cutoffs; see [Reranker](#reranker).
+
+### 5. Start
+
+```
 docker compose up -d --build
 ```
 
-The submodule URL is a local path (`../common-proto`) until the repos have remotes, and git blocks local-file submodules unless `protocol.file.allow=always` is set for the command. A fresh clone works the same way: `git -c protocol.file.allow=always clone --recurse-submodules <path>/business-layer`.
+The first build takes several minutes, mostly for the Flutter web image. Open http://localhost:8080.
 
-Open http://localhost:8080. On every start, the one-off `db-schema` container runs Liquibase `update` from `../rag-db-schema`. On first start that creates the `knowledge` and `conversation` schemas, their tables and the `vector` extension in the `rag` database; later starts apply only new changesets. `service-layer` waits for it to finish successfully. The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
+On every start, the one-off `db-schema` container runs Liquibase `update` from `../rag-db-schema`. On first start that creates the `knowledge` and `conversation` schemas, their tables and the `vector` extension in the `rag` database; later starts apply only new changesets. `service-layer` waits for it to finish successfully. The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
 
 **Upgrading from the old layout:** the five services used two databases (`rag_knowledge`, `rag_conversation`), and an interim version created the tables with Prisma migrations, which Liquibase would collide with. Start fresh with `docker compose down -v`, which deletes all volumes, including uploads and the Whisper cache.
+
+### 6. Check it
 
 - **Health:** `GET http://localhost:3000/rag/v1/health` reports every dependency:
   - the service layer (both domains)
@@ -122,7 +173,10 @@ Open http://localhost:8080. On every start, the one-off `db-schema` container ru
   - the reranker (`reranker`; reported, but not counted towards `ok`)
 - **API docs:** Swagger UI is at http://localhost:3000/rag/api.
 - **Redis** is published on host port **6380** (6379 is often taken by other projects).
-- **No GPU for Whisper:** set `WHISPER_IMAGE_TAG=latest-cpu` in `.env`.
+- **No NVIDIA GPU:** use the `COMPOSE_FILE` switch from step 4. With an NVIDIA GPU but too little VRAM, `WHISPER_IMAGE_TAG=latest-cpu` moves Whisper alone to the CPU.
+- **Speed without a GPU (expected, not measured here):**
+  - **Windows or Linux without NVIDIA:** chat, captions and transcription all run on the CPU, so answers and ingestion take several times longer.
+  - **Mac:** Ollama uses the Apple GPU outside Docker, so chat should be reasonably fast. Whisper still runs on the CPU, so audio and video ingestion is slower.
 - **Serving to other machines:** set `PUBLIC_API_BASE` to the business-layer URL the browser should use (including `/rag/v1`), and `CORS_ORIGIN` to the frontend's origin.
 
 ## What the demo shows
@@ -320,6 +374,8 @@ docker compose logs business-layer | grep -i rerank   # "reranked 20 in 600 ms" 
 ```
 
 The retrieval panel (Developer mode) then shows each hit's rerank score, the threshold says "Reranked", and kept hits say why.
+
+On a Mac (Apple Silicon), leave it off: the TEI CPU image is built for x86 (amd64) only.
 
 ### Turning it off and on
 

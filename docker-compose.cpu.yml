@@ -1,0 +1,10 @@
+# CPU-only machines (no NVIDIA GPU, or a Mac): Whisper on its CPU image, without
+# the NVIDIA reservation from docker-compose.yml. Turn it on with the COMPOSE_FILE
+# line in .env (see .env.example), or pass it per command:
+#   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
+# !reset needs Docker Compose 2.24.4 or newer.
+services:
+  whisper:
+    # Fixed tag, so a WHISPER_IMAGE_TAG=latest-cuda left in .env cannot override it.
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    deploy: !reset null
