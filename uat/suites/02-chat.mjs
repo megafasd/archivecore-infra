@@ -43,6 +43,11 @@ const haiku = await qa('CHAT-09', c2, 'Write a haiku about autumn rain.');
 rec('CHAT-09b', 'unrelated question uses no context and cites nothing', haiku.citations.length === 0, `citations=${haiku.citations.length}`);
 const capital = await qa('CHAT-10', c2, 'What is the capital of Australia?', { expect: /Canberra/i });
 rec('CHAT-10b', 'general-knowledge question cites nothing', capital.cited.length === 0, `cited=${capital.cited.length}`);
+const follow = capital.events.suggestions?.items ?? [];
+const FILE_TALK = /\b(your|my|the)\s+(files?|documents?|uploads?|data|recordings?)\b|\b(upload|uploaded|archive)\b/i;
+rec('CHAT-10c', 'without files, follow-ups come from the conversation, none about files', follow.length > 0 && !follow.some((s) => FILE_TALK.test(s)), JSON.stringify(follow), { soft: true });
+const hello = await ask((await newConv()).id, { content: 'hello' });
+rec('CHAT-10d', 'a chat that is only "hello" gets no follow-ups (the starters stay)', !(hello.events.suggestions?.items?.length > 0), JSON.stringify(hello.events.suggestions?.items ?? []), { soft: true });
 
 // Follow-ups are rewritten into standalone queries.
 const c3 = await newConv();
