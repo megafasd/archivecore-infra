@@ -266,6 +266,10 @@ Files sent with a message are recorded on that message and shown on it, so the c
 (cd ../business-layer && npm run test:e2e)      # HTTP contract: /rag/v1 routes, validation, error mapping
 (cd ../business-layer && node scripts/e2e.mjs <library-file> <attachment-file>)
 (cd ../business-layer && node scripts/ask.mjs "question" ...)
+
+# User acceptance tests: every modality, citations, attachments, corrections, OCR,
+# photos, plain language, the UI in headless Chrome (see uat/README.md)
+(cd uat && npm install && node run-all.mjs && node cleanup.mjs)
 ```
 
 `e2e.mjs` checks that a library file is used and cited, that an unrelated question uses no context and cites nothing, that a chat attachment is found in its chat and never from another one, that deleting the chat removes the attachment (through the event), and that messages persist with real token counts.

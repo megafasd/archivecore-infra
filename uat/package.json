@@ -1,0 +1,19 @@
+{
+  "name": "ai-test-uat",
+  "private": true,
+  "type": "module",
+  "description": "User acceptance tests against the running stack",
+  "scripts": {
+    "uat": "node run-all.mjs",
+    "uat:all": "node run-all.mjs --yes",
+    "ui": "node ui/browser.mjs",
+    "wording": "node harness/wording.mjs",
+    "cleanup": "node cleanup.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "playwright-core": "1.49.1"
+  }
+}
