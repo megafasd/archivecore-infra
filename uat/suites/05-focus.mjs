@@ -41,6 +41,13 @@ for (const [id, q] of [
 const t = say('SONG-3', await ask(s.id, { content: 'What does Copper Morning say about the father?' }));
 rec('SONG-3', 'a question naming one song by title is answered from it', by(t, SONGS.copper) > 0 && /furnace|gloves|worked/i.test(t.answer), `A: ${short(t.answer, 120)}`);
 
+// ---- A name a file holds in passing is no mention (a statement's address)
+const card = await upload('uat-card-statement.md', { mime: 'text/markdown' });
+await waitReady(card.body.id);
+const ph = say('MEN-1', await ask((await newConv()).id, { content: "what cheeses can i substitute for lasagna that's locally available in the Philippines?" }));
+rec('MEN-1', 'a country in a statement\'s address does not make the statement "mention" it', (ph.events.retrieval?.mentions ?? []).length === 0, `mentions=${JSON.stringify(ph.events.retrieval?.mentions)}`);
+rec('MEN-2', 'and the answer does not talk about the files', !/your files|provided files|statement|uat-card/i.test(ph.answer), `A: ${short(ph.answer, 120)}`, { soft: true });
+
 // ---- Plain language in every answer above
 const leaks = answers.filter(([, x]) => JARGON.test(x));
 rec('LANG-1', 'no internal words, labels or empty brackets in answers', leaks.length === 0, leaks.map(([id, x]) => `${id}: "${x.match(JARGON)[0]}"`).join('; ') || `${answers.length} answers clean`, { soft: true });
