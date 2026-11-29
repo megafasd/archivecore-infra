@@ -11,7 +11,7 @@ x-business-env: &business-env
   OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
   EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
   EMBED_DIM: ${EMBED_DIM:-1024}
-  CHAT_MODEL: ${CHAT_MODEL:-qwen3.5:9b}
+  CHAT_MODEL: ${CHAT_MODEL:-qwen3.5:4b}
   OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-8192}
   WHISPER_URL: http://whisper:8000
   WHISPER_MODEL: ${WHISPER_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}

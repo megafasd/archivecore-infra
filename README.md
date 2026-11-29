@@ -69,10 +69,24 @@ Chat streaming: `POST /rag/v1/conversations/:id/messages` runs the chat module i
 | Role | Model | Why |
 |---|---|---|
 | Embeddings | `qwen3-embedding:0.6b`, 1024 dimensions | Small (639 MB), multilingual, instruction-aware |
-| Chat and vision | `qwen3.5:9b` (`qwen3.5:4b` for smaller GPUs) | Reads images, so one model answers questions and captions video frames |
+| Chat and vision | `qwen3.5:4b` (`qwen3.5:9b` optional, see below) | Reads images, so one model answers questions and captions video frames |
 | Speech | faster-whisper `large-v3-turbo` | Segment timestamps, which Ollama's audio models do not give |
 
-All model names are environment variables. With the default `qwen3.5:9b` on an 8 GB GPU (RTX 3060 Ti), the chat model does not fit in VRAM next to the embedding model: about 88% of it runs on the GPU and the rest on the CPU, and answers take roughly 3× longer than with `qwen3.5:4b` (measured: 4.5–11 s end to end, against 1.6–3.8 s). `qwen3.5:4b` fits entirely in 8 GB; set `CHAT_MODEL=qwen3.5:4b` in `.env` for speed. With the 4B model, peak VRAM during video ingestion is about 6.1 GB; with the 9B model the GPU is full during chat already, so ingestion is slower too.
+All model names are environment variables. The default `qwen3.5:4b` fits entirely in an 8 GB GPU (RTX 3060 Ti) next to the embedding model; peak VRAM during video ingestion is about 6.1 GB. `qwen3.5:9b` gives somewhat better answers but does not fit: about 88% of it runs on the GPU and the rest on the CPU, so answers take roughly 3× longer (measured: 4.5–11 s end to end, against 1.6–3.8 s with 4B), and much longer when other apps also use VRAM (see below). It was the default for a while and was moved back to 4B for that reason.
+
+### Switching models
+
+```
+node scripts/switch-model.mjs        # status: configured model, what Ollama has loaded, pulled models
+node scripts/switch-model.mjs 4b     # qwen3.5:4b
+node scripts/switch-model.mjs 9b     # qwen3.5:9b (or any pulled model by full name)
+```
+
+It sets `CHAT_MODEL` in `.env` (and `../business-layer/.env`), unloads the old model, restarts the business layer, waits until it is healthy, and loads the new chat model and the embedding model with the app's own `num_ctx` and `keep_alive`, so the first question does not wait for a load. A switch takes about 12–15 s. It warns when part of the model runs on the CPU.
+
+Two things matter on an 8 GB GPU:
+- **Unload what you are not using.** Ollama keeps a model loaded for `OLLAMA_KEEP_ALIVE` (2 minutes) after its last use; two chat models at once do not fit. The script unloads the old one; by hand: `curl http://localhost:11434/api/generate -d '{"model":"qwen3.5:9b","keep_alive":0}'`.
+- **Other apps use VRAM too** (editors, browsers, music apps). With `qwen3.5:9b` the GPU is nearly full, and when Windows starts paging graphics memory a question can take minutes instead of seconds (measured: 146 s for a question that took 4.5–11 s earlier the same day). Close GPU-heavy apps or switch to 4B.
 
 ## Run it
 
@@ -80,7 +94,7 @@ Prerequisites: Docker Desktop with NVIDIA GPU support, and [Ollama](https://olla
 
 ```
 ollama pull qwen3-embedding:0.6b
-ollama pull qwen3.5:9b        # or qwen3.5:4b, see Models
+ollama pull qwen3.5:4b        # optional: ollama pull qwen3.5:9b, see Models
 
 # both layers take the gRPC contracts from the common-proto submodule (at src/app/common-proto)
 git -C ../business-layer -c protocol.file.allow=always submodule update --init
@@ -262,7 +276,7 @@ See [`.env.example`](.env.example). The main knobs:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `CHAT_MODEL`, `EMBED_MODEL`, `EMBED_DIM` | `qwen3.5:9b`, `qwen3-embedding:0.6b`, `1024` | Changing the embedding dimension needs a new migration in `rag-db-schema` |
+| `CHAT_MODEL`, `EMBED_MODEL`, `EMBED_DIM` | `qwen3.5:4b`, `qwen3-embedding:0.6b`, `1024` | Changing the embedding dimension needs a new migration in `rag-db-schema` |
 | `OLLAMA_NUM_CTX` | `8192` | Context window used for every chat call |
 | `CHUNK_TOKENS`, `CHUNK_OVERLAP` | `400`, `60` | Chunk size and overlap |
 | `MEDIA_WINDOW_SECONDS` | `30` | Longest span of audio or video per chunk |
