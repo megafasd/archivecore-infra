@@ -1,6 +1,15 @@
 # Archive Core
 
-Part of **Archive Core**, a six-repo project (archivecore-bl-api, archivecore-sl-service, archivecore-web, archivecore-infra, archivecore-db-schema, archivecore-common-proto) cloned side by side in one folder; see [Get the code](https://github.com/megafasd/archivecore-infra#2-get-the-code).
+Part of **Archive Core**, a six-repo project cloned side by side in one folder; see [Get the code](https://github.com/megafasd/archivecore-infra#2-get-the-code).
+
+| Repo | What it holds |
+|---|---|
+| [archivecore-infra](https://github.com/megafasd/archivecore-infra) | Docker Compose setup, this README, the [user guide](docs/USER-GUIDE.md) and the UAT suites |
+| [archivecore-web](https://github.com/megafasd/archivecore-web) | Flutter web app: chat, Archive, source viewer |
+| [archivecore-bl-api](https://github.com/megafasd/archivecore-bl-api) | Business layer (NestJS): REST + SSE, the chat loop, media ingestion |
+| [archivecore-sl-service](https://github.com/megafasd/archivecore-sl-service) | Service layer (NestJS): documents, chunks, search and conversations over gRPC |
+| [archivecore-db-schema](https://github.com/megafasd/archivecore-db-schema) | Database schema: Liquibase migrations, DBML diagrams |
+| [archivecore-common-proto](https://github.com/megafasd/archivecore-common-proto) | Shared gRPC contracts and generated TypeScript |
 
 Archive Core is a chatbot that answers from your own text, PDF, audio, video and image files when they are relevant, and from general knowledge when they are not. Everything runs locally:
 - Flutter web
@@ -51,9 +60,9 @@ Browser ── Flutter web (:8080)
 | **reranker** (optional) | AI runtime | Cross-encoder relevance scores for the chat loop (see [Reranker](#reranker)) | 8001 |
 
 Rules the layout enforces:
-- **The database schema has its own repo.** [`rag-db-schema`](https://github.com/megafasd/archivecore-db-schema) defines and migrates every schema, table and index with Liquibase. The service layer never migrates; it introspects the database (`prisma db pull`) and generates its Prisma client.
+- **The database schema has its own repo.** [`archivecore-db-schema`](https://github.com/megafasd/archivecore-db-schema) defines and migrates every schema, table and index with Liquibase. The service layer never migrates; it introspects the database (`prisma db pull`) and generates its Prisma client.
 - **Schema per domain.** The knowledge and conversation domains each own a Postgres schema in one database. The only link between them, `knowledge.document.conversation_id`, is a plain id kept consistent by events.
-- **The business layer never touches a database.** All data goes through gRPC to the service layer. The contracts live in [`common-proto`](https://github.com/megafasd/archivecore-common-proto) (`proto/<domain_x>/<entity>/<entity>_{entities,service}.proto`), a git submodule of both layers that also holds the generated TypeScript, so neither layer runs protoc. The business layer serves no gRPC.
+- **The business layer never touches a database.** All data goes through gRPC to the service layer. The contracts live in [`archivecore-common-proto`](https://github.com/megafasd/archivecore-common-proto) (`proto/<domain_x>/<entity>/<entity>_{entities,service}.proto`), a git submodule of both layers that also holds the generated TypeScript, so neither layer runs protoc. The business layer serves no gRPC.
 - **The frontend only talks to the business layer.**
 
 ### Events and jobs (Redis)
