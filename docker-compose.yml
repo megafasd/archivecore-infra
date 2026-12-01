@@ -134,7 +134,7 @@ services:
       postgres: { condition: service_healthy }
     restart: "no"
 
-  # ---------- service layer (rag-sl-service: data, gRPC, Prisma client only) ----------
+  # ---------- service layer (archivecore-sl-service: data, gRPC, Prisma client only) ----------
 
   service-layer:
     build:
@@ -154,7 +154,7 @@ services:
       redis: { condition: service_healthy }
     restart: unless-stopped
 
-  # ---------- business layer (rag-bl-api: HTTP, chat, ingestion; no database driver) ----------
+  # ---------- business layer (archivecore-bl-api: HTTP, chat, ingestion; no database driver) ----------
 
   business-layer:
     build:
