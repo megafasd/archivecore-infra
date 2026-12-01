@@ -192,6 +192,8 @@ On every start, the one-off `db-schema` container runs Liquibase `update` from `
 
 ## What the demo shows
 
+New to the app? The **[user guide](docs/USER-GUIDE.md)** walks through it with screenshots: Normal mode for everyday use, Developer mode for seeing how each answer was found.
+
 **Knowledge base.** Drop in `.txt`, `.md`, `.pdf` (scanned pages included), audio, video, or `.png`/`.jpg`/`.webp` images. Each file shows its pipeline stage live (queued, extracting, transcribing, reading pictures, analyzing, embedding, ready), and **Reindex** runs the pipeline again on a stored file. Opening a file shows its **chunk inspector**: every chunk's text, approximate token count, time range or PDF page, picture, and the first values of its embedding vector.
 
 **Chat.** Answers stream token by token. Citation markers like `[1]` and the chips under an answer open the source; audio and video open at the cited timestamp. When the model writes no markers (small models often do not), the chips list every source it was given. Citations of PDFs show their page. The **retrieved context** panel shows, for the selected answer, the search query actually used, every candidate chunk with its cosine similarity, its vector and full-text rank, fused score and reranker score, whether it went into the prompt and why (a file you sent, the reranker, similarity, or an exact-word match) or why not, whether a correction from this chat was read into it, and the real prompt and completion token counts from Ollama next to our own estimate.
