@@ -23,7 +23,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const infra = join(dirname(fileURLToPath(import.meta.url)), '..');
-const envFiles = [join(infra, '.env'), join(infra, '..', 'business-layer', '.env')];
+const envFiles = [join(infra, '.env'), join(infra, '..', 'archivecore-bl-api', '.env')];
 const ollama = (process.env.OLLAMA_HOST ?? 'http://localhost:11434').replace(/\/$/, '');
 const api = (process.env.API_BASE ?? 'http://localhost:3000/rag/v1').replace(/\/$/, '');
 

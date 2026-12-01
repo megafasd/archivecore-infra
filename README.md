@@ -15,12 +15,12 @@ This repo (`infra`) holds the Docker Compose file and is the entry point. The ap
 
 ```
 ai-test/
-  infra/            docker-compose.yml, this README
-  frontend/         Flutter web (nginx)
-  business-layer/   archivecore-bl-api: REST + SSE, the chat loop, media ingestion (one Nest app)
-  service-layer/    archivecore-sl-service: documents, chunks, search, conversations over gRPC (one Nest app, Prisma client)
-  rag-db-schema/    the database schema: Liquibase migrations, DBML diagrams (like the reference project's reference-db-schema)
-  common-proto/     the gRPC contracts and their generated TypeScript; a git submodule of both layers
+  archivecore-infra/          docker-compose.yml, this README
+  archivecore-web/            Flutter web (nginx)
+  archivecore-bl-api/         business layer: REST + SSE, the chat loop, media ingestion (one Nest app)
+  archivecore-sl-service/     service layer: documents, chunks, search, conversations over gRPC (one Nest app, Prisma client)
+  archivecore-db-schema/      the database schema: Liquibase migrations, DBML diagrams (like the reference project's reference-db-schema)
+  archivecore-common-proto/   the gRPC contracts and their generated TypeScript; a git submodule of both layers
 ```
 
 ## Architecture
@@ -88,7 +88,7 @@ node scripts/switch-model.mjs 4b     # qwen3.5:4b
 node scripts/switch-model.mjs 9b     # qwen3.5:9b (or any pulled model by full name)
 ```
 
-It sets `CHAT_MODEL` in `.env` (and `../business-layer/.env`), unloads the old model, restarts the business layer, waits until it is healthy, and loads the new chat model and the embedding model with the app's own `num_ctx` and `keep_alive`, so the first question does not wait for a load. A switch takes about 12–15 s. It warns when part of the model runs on the CPU.
+It sets `CHAT_MODEL` in `.env` (and `../archivecore-bl-api/.env`), unloads the old model, restarts the business layer, waits until it is healthy, and loads the new chat model and the embedding model with the app's own `num_ctx` and `keep_alive`, so the first question does not wait for a load. A switch takes about 12–15 s. It warns when part of the model runs on the CPU.
 
 Two things matter on an 8 GB GPU:
 - **Unload what you are not using.** Ollama keeps a model loaded for `OLLAMA_KEEP_ALIVE` (2 minutes) after its last use; two chat models at once do not fit. The script unloads the old one; by hand: `curl http://localhost:11434/api/generate -d '{"model":"qwen3.5:9b","keep_alive":0}'`.
@@ -112,30 +112,30 @@ Plan for about 16 GB of RAM and 20 GB of free disk: the Docker images, about 4 G
 
 ### 2. Get the code
 
-On GitHub the repos are named `archivecore-*`; each is cloned into a folder with the name shown last on its line. The six folders sit side by side in one folder, under exactly these folder names, because `docker-compose.yml` builds from `../business-layer`, `../service-layer` and so on:
+The six repos sit side by side in one folder, under their own names, because `docker-compose.yml` builds from `../archivecore-bl-api`, `../archivecore-sl-service` and so on:
 
 ```
 mkdir ai-test && cd ai-test
-git clone --recurse-submodules https://github.com/megafasd/archivecore-bl-api business-layer
-git clone --recurse-submodules https://github.com/megafasd/archivecore-sl-service service-layer
-git clone https://github.com/megafasd/archivecore-web frontend
-git clone https://github.com/megafasd/archivecore-infra infra
-git clone https://github.com/megafasd/archivecore-db-schema rag-db-schema
-git clone https://github.com/megafasd/archivecore-common-proto common-proto
-cd infra
+git clone --recurse-submodules https://github.com/megafasd/archivecore-bl-api
+git clone --recurse-submodules https://github.com/megafasd/archivecore-sl-service
+git clone https://github.com/megafasd/archivecore-web
+git clone https://github.com/megafasd/archivecore-infra
+git clone https://github.com/megafasd/archivecore-db-schema
+git clone https://github.com/megafasd/archivecore-common-proto
+cd archivecore-infra
 ```
 
 The result is one folder with six siblings:
 
 ```
 ai-test/
-  business-layer/   service-layer/   frontend/
-  infra/            rag-db-schema/   common-proto/
+  archivecore-bl-api/      archivecore-sl-service/   archivecore-web/
+  archivecore-infra/       archivecore-db-schema/    archivecore-common-proto/
 ```
 
 - **`common-proto` is a submodule of both layers.** It holds the gRPC contracts, at `src/app/common-proto`. Its URL is relative (`../archivecore-common-proto`), so on GitHub it must be a repo named `archivecore-common-proto` under the same owner as the layers.
-- **From a fork or another account,** replace `megafasd` with that owner in every URL. If a repo has a different name there, clone it into the expected folder: `git clone <url> business-layer`.
-- **If a layer was cloned without `--recurse-submodules`,** fetch the submodule afterwards: `git -C business-layer submodule update --init`.
+- **From a fork or another account,** replace `megafasd` with that owner in every URL. If a repo has a different name there, clone it into the expected folder: `git clone <url> archivecore-bl-api`.
+- **If a layer was cloned without `--recurse-submodules`,** fetch the submodule afterwards: `git -C archivecore-bl-api submodule update --init`.
 - **When cloning from a local folder instead of GitHub,** git blocks file-path submodules unless `protocol.file.allow=always` is set: `git -c protocol.file.allow=always clone --recurse-submodules <path>/business-layer`.
 
 ### 3. Pull the models
@@ -170,7 +170,7 @@ docker compose up -d --build
 
 The first build takes several minutes, mostly for the Flutter web image. Open http://localhost:8080.
 
-On every start, the one-off `db-schema` container runs Liquibase `update` from `../rag-db-schema`. On first start that creates the `knowledge` and `conversation` schemas, their tables and the `vector` extension in the `rag` database; later starts apply only new changesets. `service-layer` waits for it to finish successfully. The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
+On every start, the one-off `db-schema` container runs Liquibase `update` from `../archivecore-db-schema`. On first start that creates the `knowledge` and `conversation` schemas, their tables and the `vector` extension in the `rag` database; later starts apply only new changesets. `service-layer` waits for it to finish successfully. The first audio or video upload downloads the Whisper model (about 1.6 GB) into a volume.
 
 **Upgrading from the old layout:** the five services used two databases (`rag_knowledge`, `rag_conversation`), and an interim version created the tables with Prisma migrations, which Liquibase would collide with. Start fresh with `docker compose down -v`, which deletes all volumes, including uploads and the Whisper cache.
 
@@ -322,15 +322,15 @@ Files sent with a message are recorded on that message and shown on it, so the c
 ```
 # Unit tests: chunking, timestamp windows, scene planning, prompt budgeting and pictures, RRF,
 # relevance (reranker, keyword rule), overrides, corrections, PDF pages and rendering, timeouts
-(cd ../business-layer && npm test)
-(cd ../service-layer && npm test)
+(cd ../archivecore-bl-api && npm test)
+(cd ../archivecore-sl-service && npm test)
 
 # End to end, against the running stack
-(cd ../service-layer && npm run smoke)          # every RPC, paging, scope isolation, overrides, compare-and-set, conversation.deleted
-(cd ../service-layer && npm run test:e2e)       # boots the service layer, gRPC health
-(cd ../business-layer && npm run test:e2e)      # HTTP contract: /rag/v1 routes, validation, error mapping
-(cd ../business-layer && node scripts/e2e.mjs <library-file> <attachment-file>)
-(cd ../business-layer && node scripts/ask.mjs "question" ...)
+(cd ../archivecore-sl-service && npm run smoke)          # every RPC, paging, scope isolation, overrides, compare-and-set, conversation.deleted
+(cd ../archivecore-sl-service && npm run test:e2e)       # boots the service layer, gRPC health
+(cd ../archivecore-bl-api && npm run test:e2e)      # HTTP contract: /rag/v1 routes, validation, error mapping
+(cd ../archivecore-bl-api && node scripts/e2e.mjs <library-file> <attachment-file>)
+(cd ../archivecore-bl-api && node scripts/ask.mjs "question" ...)
 
 # User acceptance tests: every modality, citations, attachments, corrections, OCR,
 # photos, plain language, the UI in headless Chrome (see uat/README.md)
@@ -344,10 +344,10 @@ Resilience: `docker compose restart business-layer` during a video ingest; the j
 Calling the service layer directly:
 
 ```
-docker run --rm -v "$PWD/../common-proto/proto:/proto" fullstorydev/grpcurl \
+docker run --rm -v "$PWD/../archivecore-common-proto/proto:/proto" fullstorydev/grpcurl \
   -plaintext -import-path /proto -proto health/grpc-health-check.proto \
   host.docker.internal:50051 healthcheck.HealthCheckService/Check
-docker run --rm -v "$PWD/../common-proto/proto:/proto" fullstorydev/grpcurl \
+docker run --rm -v "$PWD/../archivecore-common-proto/proto:/proto" fullstorydev/grpcurl \
   -plaintext -import-path /proto -proto domain_knowledge/knowledge_service.proto -d '{"limit": 5}' \
   host.docker.internal:50051 knowledge_service_api.DocumentService/ListDocuments
 ```
@@ -361,7 +361,7 @@ docker compose run --rm db-schema status --verbose   # pending changesets
 docker compose run --rm db-schema history            # applied changesets
 ```
 
-After adding a migration to `../rag-db-schema`, apply it with `docker compose build db-schema && docker compose run --rm db-schema`. Then refresh the service layer's client: `npm run prisma:pull && npm run prisma:generate` in `../service-layer`.
+After adding a migration to `../archivecore-db-schema`, apply it with `docker compose build db-schema && docker compose run --rm db-schema`. Then refresh the service layer's client: `npm run prisma:pull && npm run prisma:generate` in `../archivecore-sl-service`.
 
 ## Reranker
 
@@ -417,7 +417,7 @@ Turn it off, or change the model, when:
 | `RERANK_TIMEOUT_SECONDS` | `10` | Longest wait before falling back to the cutoffs |
 | `RERANK_HOST_PORT` | `8001` | Host port (127.0.0.1 only) |
 
-**Calibrating `RERANK_MIN_SCORE`** (after changing the model): run `node scripts/ask.mjs` in `../business-layer` with questions your files answer and a few unrelated ones, and pick a score between the two groups. The output shows each hit's `rerankScore`. MiniLM gave answering passages ~1.00 and the rest ≤0.01, so 0.2 has a wide margin.
+**Calibrating `RERANK_MIN_SCORE`** (after changing the model): run `node scripts/ask.mjs` in `../archivecore-bl-api` with questions your files answer and a few unrelated ones, and pick a score between the two groups. The output shows each hit's `rerankScore`. MiniLM gave answering passages ~1.00 and the rest ≤0.01, so 0.2 has a wide margin.
 
 **Files the user points at** (sent with the message, or named in it) are never filtered by the reranker: such a file's chunks always go in, as without it.
 

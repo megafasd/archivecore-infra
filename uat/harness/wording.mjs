@@ -16,7 +16,7 @@ import { FIX, JARGON, DECLINES, ROOT } from '../lib.mjs';
 const OLLAMA = process.env.UAT_OLLAMA ?? 'http://localhost:11434';
 const MODEL = process.env.UAT_MODEL ?? 'qwen3.5:4b';
 const RUNS = Number(process.env.RUNS ?? 5);
-const src = readFileSync(join(ROOT, '..', '..', 'business-layer', 'src', 'app', 'modules', 'chat', 'domain', 'utils', 'personality.util.ts'), 'utf8');
+const src = readFileSync(join(ROOT, '..', '..', 'archivecore-bl-api', 'src', 'app', 'modules', 'chat', 'domain', 'utils', 'personality.util.ts'), 'utf8');
 const SYSTEM = src.match(/export const SYSTEM_PROMPT = `([\s\S]*?)`;/)[1];
 
 // ---- prompt builder, as in prompt-builder.util.ts
